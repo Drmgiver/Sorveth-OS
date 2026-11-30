@@ -816,7 +816,7 @@ pub unsafe fn unmap_dynamic_process_page(
         if rec.generation() != claim.handle.generation()
             || rec.owner() != owner
             || rec.span() != claim.span
-            || rec.references() != 2
+            || rec.references() != 1
             || rec.mappings() != 1
             || rec.is_quarantined()
         {
@@ -2487,7 +2487,7 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
         if frame.generation() != claim.handle.generation()
             || frame.owner() != FrameOwner::PROCESS_PAGE_TABLES
             || frame.span() != claim.span
-            || frame.references() != 2
+            || frame.references() != 1
             || frame.mappings() != 1
             || frame.is_quarantined()
         {
