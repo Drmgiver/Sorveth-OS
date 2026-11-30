@@ -2501,7 +2501,7 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
     if data.generation() != data_claim.handle.generation()
         || data.owner() != FrameOwner::PROCESS_DYNAMIC_DATA
         || data.span() != data_claim.span
-        || data.references() != 2
+        || data.references() != 1
         || data.mappings() != 1
         || data.is_quarantined()
     {
