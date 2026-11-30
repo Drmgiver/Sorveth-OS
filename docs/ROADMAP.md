@@ -658,3 +658,22 @@ capability, A->B/B->A hardware-isolation and interactive monitor
 acceptance checks remain required. M2-J is a complete **bounded
 bootstrap proof** with those stated limitations, not finished
 production-grade user memory infrastructure.
+
+
+## M2-K.3r — Ring-3 entry through a dynamic process root
+
+The baseline QEMU user probe now executes from a dynamic process root. The
+kernel creates the root before preparing the probe's source image, copies the
+bounded machine-code image into a private user RX page, and maps a separate
+private RW/NX stack page. A generation-safe task binding and the existing
+root audit authorize the CR3 transition before IRETQ enters CPL3. The INT80
+roundtrip and existing capability checks still run, followed by the expected
+user-mode protection fault when the probe reads a supervisor-only kernel
+address. QEMU requires a marker emitted only after the first trap confirms
+that CPL3 execution reached the kernel.
+
+This is a boot-time acceptance probe, not an ELF loader, general process
+launcher, or preemptive scheduler. It uses one fixed test image, a temporary
+kernel task binding, a single CPU with interrupts disabled, and inherited
+supervisor mappings. Dynamic process teardown after user execution and
+production fault recovery remain future work.
