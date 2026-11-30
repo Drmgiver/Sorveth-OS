@@ -14,6 +14,7 @@ mod interrupts;
 mod isolation;
 mod monitor;
 mod process_roots;
+pub mod process_image;
 mod root;
 mod screen;
 mod serial;
