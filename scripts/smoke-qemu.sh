@@ -467,6 +467,7 @@ for side in a b; do
   'SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page' \
   'SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page' \
   'SORVETH M2-K.3q: dynamic roots pair an RX code page with a writable NX stack page' \
+  'SORVETH M2-K.3r: dynamic process entered CPL3' \
   'SORVETH M2-K.1d: user-copy integrity verified through owned frame aliases' \
   'SORVETH M2-K.1d: scheduler owned-frame audit and restored root denial verified' \
   'SORVETH M2-K.1d: live supervisor code stack IDT TSS mappings audited' \
