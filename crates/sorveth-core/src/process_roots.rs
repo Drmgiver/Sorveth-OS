@@ -1167,6 +1167,7 @@ pub(crate) fn pin_user_pages(
             sorveth_frames::FrameOwner::PROCESS_SECOND_DATA
         }
         Process::Dynamic(_) => return Err(()),
+    };
     let mut pins = UserPagePins {
         process,
         claims: [None; sorveth_paging::user_walk::MAX_RESOLVED_PAGES],
@@ -1372,6 +1373,7 @@ unsafe fn map_dynamic_user_buffer_inner(
         Process::First => (2, unsafe { PROCESS_RECORDS[0].dynamic_claim }),
         Process::Second => (5, unsafe { PROCESS_RECORDS[1].dynamic_claim }),
         Process::Dynamic(_) => return Err(Error::Unsupported),
+    };
     if dynamic_claim.is_some() {
         return Err(Error::AlreadyMapped);
     }
@@ -1500,6 +1502,7 @@ pub unsafe fn unmap_dynamic_user_buffer(
         Process::First => (2, unsafe { PROCESS_RECORDS[0].dynamic_claim }),
         Process::Second => (5, unsafe { PROCESS_RECORDS[1].dynamic_claim }),
         Process::Dynamic(_) => return Err(Error::Unsupported),
+    };
     let claim = claim.ok_or(Error::NotMapped)?;
     let expected_virtual = user_base(slot).ok_or(Error::VerificationFailed)? + 2 * PAGE;
     if mapping.virtual_address != expected_virtual
@@ -1836,6 +1839,7 @@ pub unsafe fn attach_test_probe(process: Process, entry: u64) -> Result<u64, Err
         Process::First => Process::Second,
         Process::Second => Process::First,
         Process::Dynamic(_) => return Err(Error::Unsupported),
+    };
     let (other_root, foreign_slot) = process_root(other).ok_or(Error::KernelUnavailable)?;
     let kernel = crate::root::kernel_root_physical().ok_or(Error::KernelUnavailable)?;
     if entry >= 0x0000_8000_0000_0000 || entry & ((1u64 << 39) - 1) != 0 {
@@ -2196,6 +2200,7 @@ pub unsafe fn walk_process_user_range(
         Process::First => [root, tables[0], tables[1], tables[2]],
         Process::Second => [root, tables[3], tables[4], tables[5]],
         Process::Dynamic(_) => return Err(WalkError::InvalidRoot),
+    };
 
     // Deny any entry outside this process's audited four-frame whitelist,
     // then read through the kernel-owned high-half window. No page-table
