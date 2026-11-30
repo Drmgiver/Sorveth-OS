@@ -566,9 +566,9 @@ pub unsafe fn create_process_root(pool: &sorveth_frames::FramePool<256>) -> Resu
         if let Some(previous) = unsafe { RETIRED_DYNAMIC_ROOT_CLAIMS[ordinal] } {
             // Other legitimate ledger claims may use a reclaimed frame before
             // this slot is allocated again. If the same physical frame is
-            // reused, its generation must advance exactly once.
+            // reused, its generation must have advanced.
             if previous.span.start == claim.span.start
-                && previous.handle.generation().checked_add(1) != Some(claim.handle.generation())
+                && previous.handle.generation() >= claim.handle.generation()
             {
                 unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
                 return Err(Error::VerificationFailed);
