@@ -453,23 +453,6 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
         crate::halt_forever();
     }
     crate::serial::write_line("Sorveth scheduler CR3: A B A B private address spaces verified");
-    #[cfg(all(
-        feature = "qemu-user",
-        not(any(
-            feature = "qemu-isolate-a",
-            feature = "qemu-isolate-b",
-            feature = "qemu-transfer-a",
-            feature = "qemu-transfer-b"
-        ))
-    ))]
-    let dynamic_user_process =
-        match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) } {
-        Ok(process) => process,
-        Err(_) => {
-            crate::serial::write_line("FATAL: dynamic user process root reservation failed");
-            crate::halt_forever();
-        }
-    };
     if unsafe { crate::address_scheduler::verify_dynamic_process_roots() }.is_err() {
         crate::serial::write_line("FATAL: dynamic process root lifecycle failed");
         crate::halt_forever();
@@ -611,9 +594,16 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
                 crate::halt_forever();
             }
         };
-        // This root was reserved before the dynamic-root lifecycle probes, so
-        // their allocator reclamation checks cannot consume its frame.
-        let process = dynamic_user_process;
+        // Create this root before preparing the legacy source probe, so
+        // the probe's temporary kernel-root mapping is not inherited as USER.
+        let process =
+            match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) } {
+                Ok(process) => process,
+                Err(_) => {
+                    crate::serial::write_line("FATAL: dynamic user process root creation failed");
+                    crate::halt_forever();
+                }
+            };
         let probe = match crate::root::prepare_user_probe(&crate::FRAME_POOL, allowed, foreign) {
             Ok(probe) => probe,
             Err(_) => {
