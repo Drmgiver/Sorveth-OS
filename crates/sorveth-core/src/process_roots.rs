@@ -345,26 +345,24 @@ pub unsafe fn prepare_and_verify(pool: &sorveth_frames::FramePool<256>) -> Resul
         };
         let previous_records = unsafe { PROCESS_RECORDS };
         unsafe {
-            PROCESS_RECORDS = [
-                ProcessRecord {
-                    root_physical: a,
-                    slot: slot_a,
-                    root_claim: claims[0],
-                    data_frame: previous_records[0].data_frame,
-                    data_generation: previous_records[0].data_generation,
-                    data_claim: None,
-                    dynamic_claim: None,
-                },
-                ProcessRecord {
-                    root_physical: b,
-                    slot: slot_b,
-                    root_claim: claims[1],
-                    data_frame: previous_records[1].data_frame,
-                    data_generation: previous_records[1].data_generation,
-                    data_claim: None,
-                    dynamic_claim: None,
-                },
-            ];
+            PROCESS_RECORDS[0] = ProcessRecord {
+                root_physical: a,
+                slot: slot_a,
+                root_claim: claims[0],
+                data_frame: previous_records[0].data_frame,
+                data_generation: previous_records[0].data_generation,
+                data_claim: None,
+                dynamic_claim: None,
+            };
+            PROCESS_RECORDS[1] = ProcessRecord {
+                root_physical: b,
+                slot: slot_b,
+                root_claim: claims[1],
+                data_frame: previous_records[1].data_frame,
+                data_generation: previous_records[1].data_generation,
+                data_claim: None,
+                dynamic_claim: None,
+            };
         }
         ROOTS_RETIRED.store(false, Ordering::Release);
         READY.store(true, Ordering::Release);
