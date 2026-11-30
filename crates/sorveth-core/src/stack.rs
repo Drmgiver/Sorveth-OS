@@ -462,9 +462,8 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
             feature = "qemu-transfer-b"
         ))
     ))]
-    let dynamic_user_process = match unsafe {
-        crate::process_roots::create_process_root(&crate::FRAME_POOL)
-    } {
+    let dynamic_user_process =
+        match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) } {
         Ok(process) => process,
         Err(_) => {
             crate::serial::write_line("FATAL: dynamic user process root reservation failed");
