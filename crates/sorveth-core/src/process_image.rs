@@ -23,6 +23,7 @@ pub enum Error {
     InvalidMagic,
     UnsupportedClassOrEndian,
     UnsupportedType,
+    InvalidLoadBias,
     UnsupportedMachine,
     InvalidHeader,
     TooManyProgramHeaders,
@@ -52,6 +53,8 @@ pub struct Segment {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
+    pub image_type: u16,
+    pub load_bias: u64,
     pub entry: u64,
     pub segments: [Option<Segment>; MAX_LOAD_SEGMENTS],
     pub segment_count: u8,
@@ -100,6 +103,11 @@ fn round_up_page(value: u64) -> Option<u64> {
 /// entry point inside an executable load segment. The returned layout can be
 /// consumed by a frame-backed loader without trusting any ELF offset again.
 pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
+    parse_with_load_bias(bytes, 0)
+}
+
+/// Validate an ELF image and apply a page-aligned load bias to ET_DYN images.
+pub fn parse_with_load_bias(bytes: &[u8], load_bias: u64) -> Result<Layout, Error> {
     if bytes.len() < ELF_HEADER_SIZE {
         return Err(Error::TruncatedHeader);
     }
@@ -109,8 +117,14 @@ pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
     if bytes[4] != 2 || bytes[5] != 1 || bytes[6] != 1 {
         return Err(Error::UnsupportedClassOrEndian);
     }
-    if read_u16(bytes, 16) != Some(2) {
+    let image_type = read_u16(bytes, 16).ok_or(Error::InvalidHeader)?;
+    if image_type != 2 && image_type != 3 {
         return Err(Error::UnsupportedType);
+    }
+    if (image_type == 2 && load_bias != 0)
+        || (image_type == 3 && load_bias & (PAGE_SIZE - 1) != 0)
+    {
+        return Err(Error::InvalidLoadBias);
     }
     if read_u16(bytes, 18) != Some(62) {
         return Err(Error::UnsupportedMachine);
@@ -125,7 +139,8 @@ pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
         return Err(Error::ImageTooLarge);
     }
 
-    let entry = read_u64(bytes, 24).ok_or(Error::TruncatedHeader)?;
+    let raw_entry = read_u64(bytes, 24).ok_or(Error::TruncatedHeader)?;
+    let entry = raw_entry.checked_add(load_bias).ok_or(Error::AddressOverflow)?;
     let program_offset = read_u64(bytes, 32).ok_or(Error::TruncatedHeader)?;
     let program_count = read_u16(bytes, 56).ok_or(Error::TruncatedHeader)? as usize;
     if program_count == 0 || program_count > MAX_PROGRAM_HEADERS {
@@ -143,6 +158,8 @@ pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
     }
 
     let mut layout = Layout {
+        image_type,
+        load_bias,
         entry,
         segments: [None; MAX_LOAD_SEGMENTS],
         segment_count: 0,
@@ -160,7 +177,11 @@ pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
 
         let flags = read_u32(bytes, at + 4).ok_or(Error::TruncatedProgramHeaders)?;
         let file_offset = read_u64(bytes, at + 8).ok_or(Error::TruncatedProgramHeaders)?;
-        let virtual_address = read_u64(bytes, at + 16).ok_or(Error::TruncatedProgramHeaders)?;
+        let raw_virtual_address =
+            read_u64(bytes, at + 16).ok_or(Error::TruncatedProgramHeaders)?;
+        let virtual_address = raw_virtual_address
+            .checked_add(load_bias)
+            .ok_or(Error::AddressOverflow)?;
         let file_size = read_u64(bytes, at + 32).ok_or(Error::TruncatedProgramHeaders)?;
         let memory_size = read_u64(bytes, at + 40).ok_or(Error::TruncatedProgramHeaders)?;
         let alignment = read_u64(bytes, at + 48).ok_or(Error::TruncatedProgramHeaders)?;
@@ -178,11 +199,11 @@ pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
         }
         if alignment > 1
             && (!alignment.is_power_of_two()
-                || virtual_address % alignment != file_offset % alignment)
+                || raw_virtual_address % alignment != file_offset % alignment)
         {
             return Err(Error::InvalidLoadSegment);
         }
-        if virtual_address % PAGE_SIZE != file_offset % PAGE_SIZE {
+        if raw_virtual_address % PAGE_SIZE != file_offset % PAGE_SIZE {
             return Err(Error::InvalidLoadSegment);
         }
         let file_end = file_offset
@@ -318,6 +339,8 @@ mod tests {
     fn accepts_bounded_executable_segment_and_reports_page_plan() {
         let bytes = test_image();
         let layout = parse(&bytes).unwrap();
+        assert_eq!(layout.image_type, 2);
+        assert_eq!(layout.load_bias, 0);
         assert_eq!(layout.entry, 0x400000);
         assert_eq!(layout.segment_count, 1);
         assert_eq!(layout.image_pages, 1);
@@ -331,6 +354,35 @@ mod tests {
         materialize_segment(&bytes, segment, &mut memory).unwrap();
         assert_eq!(&memory[..4], &[0x90, 0x90, 0xeb, 0xfe]);
         assert!(memory[4..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn relocates_pie_segments_with_a_page_aligned_bias() {
+        let mut bytes = test_image();
+        put_u16(&mut bytes, 16, 3);
+        put_u64(&mut bytes, 24, 0);
+        put_u64(&mut bytes, 80, 0);
+        let bias = 0x40000000;
+        let layout = parse_with_load_bias(&bytes, bias).unwrap();
+        assert_eq!(layout.image_type, 3);
+        assert_eq!(layout.load_bias, bias);
+        assert_eq!(layout.entry, bias);
+        assert_eq!(layout.segments[0].unwrap().virtual_address, bias);
+        assert_eq!(layout.segments[0].unwrap().page_start, bias);
+    }
+
+    #[test]
+    fn rejects_unaligned_pie_bias_and_bias_on_fixed_image() {
+        let mut pie = test_image();
+        put_u16(&mut pie, 16, 3);
+        assert_eq!(
+            parse_with_load_bias(&pie, 1),
+            Err(Error::InvalidLoadBias)
+        );
+        assert_eq!(
+            parse_with_load_bias(&test_image(), PAGE_SIZE),
+            Err(Error::InvalidLoadBias)
+        );
     }
 
     #[test]
