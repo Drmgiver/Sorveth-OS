@@ -453,6 +453,13 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
         crate::halt_forever();
     }
     crate::serial::write_line("Sorveth scheduler CR3: A B A B private address spaces verified");
+    if unsafe { crate::address_scheduler::verify_dynamic_process_roots() }.is_err() {
+        crate::serial::write_line("FATAL: dynamic process root lifecycle failed");
+        crate::halt_forever();
+    }
+    crate::serial::write_line(
+        "SORVETH M2-K.3l: bounded dynamic roots create, pin, retire and reject stale identities",
+    );
     if unsafe { crate::address_scheduler::verify_lifecycle_hardening() }.is_err() {
         crate::serial::write_line("FATAL: task address-space lifecycle guards failed");
         crate::halt_forever();

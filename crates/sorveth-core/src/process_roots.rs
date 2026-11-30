@@ -47,7 +47,7 @@ const INHERITED_TABLE_CAPACITY: usize = 8192;
 // generation-bound claims. Root claims remain pinned while bootstrap
 // scheduler slots can still select these address spaces.
 #[cfg(target_arch = "x86_64")]
-const PROCESS_RECORD_COUNT: usize = 2;
+const PROCESS_RECORD_COUNT: usize = 8;
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct ProcessRecord {
@@ -75,6 +75,8 @@ static mut PROCESS_RECORDS: [ProcessRecord; PROCESS_RECORD_COUNT] =
 // Retain the last retired root handles long enough to verify safe frame reuse.
 #[cfg(target_arch = "x86_64")]
 static mut RETIRED_ROOT_CLAIMS: [Option<sorveth_frames::OwnedSpan>; 2] = [None; 2];
+#[cfg(target_arch = "x86_64")]
+static mut RETIRED_DYNAMIC_ROOT_CLAIMS: [Option<sorveth_frames::OwnedSpan>; 6] = [None; 6];
 #[cfg(target_arch = "x86_64")]
 static ROOTS_RETIRED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
@@ -144,6 +146,7 @@ pub enum Error {
     InheritedRootAncestryMismatch,
     RootReferenceUnavailable,
     ProcessMappingsStillActive,
+    NoProcessSlots,
 }
 
 /// Bounded facts about the inherited page-table ancestry reachable from
@@ -163,6 +166,8 @@ pub struct InheritedTableInventory {
 pub enum Process {
     First,
     Second,
+    /// One of six bounded dynamic process slots.
+    Dynamic(u8),
 }
 
 /// Stable slot plus the frame-claim generation for one address-space lifetime.
@@ -340,26 +345,24 @@ pub unsafe fn prepare_and_verify(pool: &sorveth_frames::FramePool<256>) -> Resul
         };
         let previous_records = unsafe { PROCESS_RECORDS };
         unsafe {
-            PROCESS_RECORDS = [
-                ProcessRecord {
-                    root_physical: a,
-                    slot: slot_a,
-                    root_claim: claims[0],
-                    data_frame: previous_records[0].data_frame,
-                    data_generation: previous_records[0].data_generation,
-                    data_claim: None,
-                    dynamic_claim: None,
-                },
-                ProcessRecord {
-                    root_physical: b,
-                    slot: slot_b,
-                    root_claim: claims[1],
-                    data_frame: previous_records[1].data_frame,
-                    data_generation: previous_records[1].data_generation,
-                    data_claim: None,
-                    dynamic_claim: None,
-                },
-            ];
+            PROCESS_RECORDS[0] = ProcessRecord {
+                root_physical: a,
+                slot: slot_a,
+                root_claim: claims[0],
+                data_frame: previous_records[0].data_frame,
+                data_generation: previous_records[0].data_generation,
+                data_claim: None,
+                dynamic_claim: None,
+            };
+            PROCESS_RECORDS[1] = ProcessRecord {
+                root_physical: b,
+                slot: slot_b,
+                root_claim: claims[1],
+                data_frame: previous_records[1].data_frame,
+                data_generation: previous_records[1].data_generation,
+                data_claim: None,
+                dynamic_claim: None,
+            };
         }
         ROOTS_RETIRED.store(false, Ordering::Release);
         READY.store(true, Ordering::Release);
@@ -406,7 +409,7 @@ pub fn process_root(process: Process) -> Option<(u64, u16)> {
     if !READY.load(Ordering::Acquire) {
         return None;
     }
-    let record = unsafe { PROCESS_RECORDS[process_index(process)] };
+    let record = unsafe { *PROCESS_RECORDS.get(process_index(process)?)? };
     if record.root_physical == 0 || record.slot == 0 {
         None
     } else {
@@ -415,16 +418,20 @@ pub fn process_root(process: Process) -> Option<(u64, u16)> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn process_index(process: Process) -> usize {
+fn process_index(process: Process) -> Option<usize> {
     match process {
-        Process::First => 0,
-        Process::Second => 1,
+        Process::First => Some(0),
+        Process::Second => Some(1),
+        Process::Dynamic(slot) => {
+            let index = 2usize.checked_add(slot as usize)?;
+            (index < PROCESS_RECORD_COUNT).then_some(index)
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 fn current_root_claim(identity: ProcessIdentity) -> Option<sorveth_frames::OwnedSpan> {
-    let claim = unsafe { PROCESS_RECORDS[process_index(identity.process)] }.root_claim?;
+    let claim = unsafe { *PROCESS_RECORDS.get(process_index(identity.process)?)? }.root_claim?;
     if claim.handle.generation() != identity.generation {
         return None;
     }
@@ -447,7 +454,7 @@ fn current_root_claim(identity: ProcessIdentity) -> Option<sorveth_frames::Owned
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn process_identity(process: Process) -> Option<ProcessIdentity> {
     process_root(process)?;
-    let claim = unsafe { PROCESS_RECORDS[process_index(process)] }.root_claim?;
+    let claim = unsafe { *PROCESS_RECORDS.get(process_index(process)?)? }.root_claim?;
     current_root_claim(ProcessIdentity {
         process,
         generation: claim.handle.generation(),
@@ -498,7 +505,7 @@ pub(crate) fn release_root_identity(identity: ProcessIdentity) -> Result<(), Err
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn root_reference_count(process: Process) -> Option<u32> {
-    let claim = unsafe { PROCESS_RECORDS[process_index(process)] }.root_claim?;
+    let claim = unsafe { *PROCESS_RECORDS.get(process_index(process)?)? }.root_claim?;
     crate::FRAME_POOL
         .claim_record_at(claim.handle.slot() as usize)
         .ok()?
@@ -509,6 +516,220 @@ pub(crate) fn root_reference_count(process: Process) -> Option<u32> {
                 && !record.is_quarantined()
         })
         .map(|record| record.references())
+}
+
+/// Create and verify a bounded empty process root after bootstrap setup.
+/// Dynamic roots inherit supervisor mappings; user mappings remain unsupported.
+///
+/// # Safety
+/// Kernel CR3 active on the bootstrap CPU with interrupts disabled.
+pub unsafe fn create_process_root(pool: &sorveth_frames::FramePool<256>) -> Result<Process, Error> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !READY.load(Ordering::Acquire) {
+            return Err(Error::KernelUnavailable);
+        }
+        let kernel = crate::root::kernel_root_physical().ok_or(Error::KernelUnavailable)?;
+        let scratch = crate::root::kernel_private_address().ok_or(Error::KernelUnavailable)?;
+        let active: u64;
+        let flags: u64;
+        asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
+        asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
+        if active & ADDRESS_MASK != kernel || flags & (1 << 9) != 0 {
+            return Err(Error::KernelUnavailable);
+        }
+        let index = unsafe {
+            (2..PROCESS_RECORD_COUNT).find(|&i| {
+                PROCESS_RECORDS[i].root_claim.is_none() && PROCESS_RECORDS[i].root_physical == 0
+            })
+        }
+        .ok_or(Error::NoProcessSlots)?;
+        let ordinal = index - 2;
+        let process = Process::Dynamic(ordinal as u8);
+        let claim = pool
+            .claim_unmapped_for(1, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?;
+        if let Some(previous) = unsafe { RETIRED_DYNAMIC_ROOT_CLAIMS[ordinal] } {
+            if previous.span.start != claim.span.start
+                || previous.handle.generation().checked_add(1) != Some(claim.handle.generation())
+            {
+                unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+                return Err(Error::VerificationFailed);
+            }
+        }
+        let mut entries = [0u64; 512];
+        if crate::root::with_physical_window(kernel, |window| {
+            let src = window as *const u64;
+            for (i, e) in entries.iter_mut().enumerate() {
+                *e = supervisor_entry(ptr::read_volatile(src.add(i)));
+            }
+        })
+        .is_err()
+        {
+            unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+            return Err(Error::PageTableStorageUnavailable);
+        }
+        let slot = match (1..256).rev().find(|&candidate| {
+            entries[candidate] & PRESENT == 0
+                && !unsafe {
+                    PROCESS_RECORDS
+                        .iter()
+                        .any(|r| r.root_claim.is_some() && r.slot as usize == candidate)
+                }
+        }) {
+            Some(v) => v,
+            None => {
+                unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+                return Err(Error::PrivateSlotsUnavailable);
+            }
+        };
+        let initialized = match crate::root::with_physical_window(claim.span.start, |window| {
+            let dst = window as *mut u64;
+            for (i, e) in entries.iter().enumerate() {
+                ptr::write_volatile(dst.add(i), *e);
+            }
+            (0..512).all(|i| {
+                let got = ptr::read_volatile(dst.add(i));
+                got == entries[i] && (got & PRESENT == 0 || got & USER == 0)
+            })
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+                return Err(Error::PageTableStorageUnavailable);
+            }
+        };
+        if !initialized {
+            unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+            return Err(Error::VerificationFailed);
+        }
+        let expected = ptr::read_volatile(scratch as *const u64);
+        asm!("mov cr3, {}",in(reg)claim.span.start,options(nostack,preserves_flags));
+        let mut observed: u64;
+        asm!("mov {}, cr3",out(reg)observed,options(nomem,nostack,preserves_flags));
+        let verified = observed & ADDRESS_MASK == claim.span.start
+            && ptr::read_volatile(scratch as *const u64) == expected;
+        asm!("mov cr3, {}",in(reg)kernel,options(nostack,preserves_flags));
+        asm!("mov {}, cr3",out(reg)observed,options(nomem,nostack,preserves_flags));
+        if !verified
+            || observed & ADDRESS_MASK != kernel
+            || ptr::read_volatile(scratch as *const u64) != expected
+        {
+            unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+            return Err(Error::VerificationFailed);
+        }
+        unsafe {
+            PROCESS_RECORDS[index] = ProcessRecord {
+                root_physical: claim.span.start,
+                slot: slot as u16,
+                root_claim: Some(claim),
+                data_frame: 0,
+                data_generation: PROCESS_RECORDS[index].data_generation,
+                data_claim: None,
+                dynamic_claim: None,
+            };
+        }
+        Ok(process)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = pool;
+        Err(Error::Unsupported)
+    }
+}
+
+/// Retire one empty dynamic process root after all scheduler references exit.
+pub unsafe fn retire_process_root(
+    process: Process,
+    pool: &sorveth_frames::FramePool<256>,
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let index = process_index(process).ok_or(Error::NoProcessSlots)?;
+        if index < 2 || !READY.load(Ordering::Acquire) {
+            return Err(Error::KernelUnavailable);
+        }
+        let kernel = crate::root::kernel_root_physical().ok_or(Error::KernelUnavailable)?;
+        let active: u64;
+        let flags: u64;
+        asm!("mov {}, cr3",out(reg)active,options(nomem,nostack,preserves_flags));
+        asm!("pushfq","pop {}",out(reg)flags,options(preserves_flags));
+        if active & ADDRESS_MASK != kernel || flags & (1 << 9) != 0 {
+            return Err(Error::KernelUnavailable);
+        }
+        let record = unsafe { PROCESS_RECORDS[index] };
+        let claim = record.root_claim.ok_or(Error::RootReferenceUnavailable)?;
+        let ordinal = index - 2;
+        if record.root_physical != claim.span.start
+            || record.slot == 0
+            || record.data_claim.is_some()
+            || record.dynamic_claim.is_some()
+        {
+            return Err(Error::ProcessMappingsStillActive);
+        }
+        let empty = crate::root::with_physical_window(record.root_physical, |w| {
+            ptr::read_volatile((w as *const u64).add(record.slot as usize)) == 0
+        })
+        .map_err(|_| Error::PageTableStorageUnavailable)?;
+        if !empty {
+            return Err(Error::ProcessMappingsStillActive);
+        }
+        let fr = pool
+            .claim_record_at(claim.handle.slot() as usize)
+            .map_err(|_| Error::FrameUnavailable)?
+            .ok_or(Error::FrameUnavailable)?;
+        if fr.generation() != claim.handle.generation()
+            || fr.owner() != sorveth_frames::FrameOwner::PROCESS_ROOTS
+            || fr.span() != claim.span
+            || fr.references() != 1
+            || fr.mappings() != 0
+            || fr.is_quarantined()
+        {
+            return Err(Error::RootReferenceUnavailable);
+        }
+        let pages = pool
+            .status()
+            .map_err(|_| Error::FrameUnavailable)?
+            .available_pages;
+        let count = pool.claim_count().map_err(|_| Error::FrameUnavailable)?;
+        unsafe {
+            PROCESS_RECORDS[index].root_physical = 0;
+            PROCESS_RECORDS[index].slot = 0;
+            PROCESS_RECORDS[index].root_claim = None;
+        }
+        if pool
+            .release_claim_reference(claim.handle, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?
+            != 0
+        {
+            return Err(Error::RootReferenceUnavailable);
+        }
+        let ticket = pool
+            .begin_quarantine(claim.handle, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?;
+        crate::root::zero_quarantined_span(pool, ticket, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?;
+        if pool
+            .status()
+            .map_err(|_| Error::FrameUnavailable)?
+            .available_pages
+            != pages.checked_add(1).ok_or(Error::VerificationFailed)?
+            || pool.claim_count().map_err(|_| Error::FrameUnavailable)?
+                != count.checked_sub(1).ok_or(Error::VerificationFailed)?
+            || process_root(process).is_some()
+        {
+            return Err(Error::VerificationFailed);
+        }
+        unsafe {
+            RETIRED_DYNAMIC_ROOT_CLAIMS[ordinal] = Some(claim);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (process, pool);
+        Err(Error::Unsupported)
+    }
 }
 
 /// Retire both bootstrap roots after all address-space mappings have been
@@ -536,6 +757,9 @@ pub unsafe fn retire_process_roots(pool: &sorveth_frames::FramePool<256>) -> Res
         let roots = unsafe { PROCESS_RECORDS };
         let claims = [roots[0].root_claim, roots[1].root_claim];
         let root_frames = [roots[0].root_physical, roots[1].root_physical];
+        if unsafe { PROCESS_RECORDS[2..].iter().any(|r| r.root_claim.is_some()) } {
+            return Err(Error::ProcessMappingsStillActive);
+        }
         if claims.iter().any(Option::is_none)
             || root_frames[0] == 0
             || root_frames[1] == 0
@@ -936,6 +1160,7 @@ pub(crate) unsafe fn audit_inherited_page_tables(
         let root = roots[match process {
             Process::First => 0,
             Process::Second => 1,
+            Process::Dynamic(_) => return Err(Error::InheritedRootAncestryMismatch),
         }];
         inventory_inherited_table(root, 4, root_bit, map)?;
     }
@@ -1013,6 +1238,7 @@ impl Drop for UserPagePins {
         let owner = match self.process {
             Process::First => sorveth_frames::FrameOwner::PROCESS_FIRST_DATA,
             Process::Second => sorveth_frames::FrameOwner::PROCESS_SECOND_DATA,
+            Process::Dynamic(_) => crate::halt_forever(),
         };
         for claim in self.claims[..self.count].iter().flatten() {
             if crate::FRAME_POOL
@@ -1044,6 +1270,7 @@ pub(crate) fn pin_user_pages(
             unsafe { PROCESS_RECORDS[1].data_claim }.ok_or(())?;
             sorveth_frames::FrameOwner::PROCESS_SECOND_DATA
         }
+        Process::Dynamic(_) => return Err(()),
     };
     let mut pins = UserPagePins {
         process,
@@ -1094,6 +1321,7 @@ fn claim_for_data_frame(process: Process, frame: u64) -> Option<sorveth_frames::
         Process::Second => (unsafe { PROCESS_RECORDS[1].data_claim }, unsafe {
             PROCESS_RECORDS[1].dynamic_claim
         }),
+        Process::Dynamic(_) => (None, None),
     };
     [primary, dynamic]
         .into_iter()
@@ -1175,6 +1403,7 @@ pub fn mapped_page(process: Process) -> Option<Mapping> {
     let physical_address = match process {
         Process::First => unsafe { PROCESS_RECORDS[0].data_frame },
         Process::Second => unsafe { PROCESS_RECORDS[1].data_frame },
+        Process::Dynamic(_) => return None,
     };
     if physical_address == 0 || physical_address & 4095 != 0 {
         return None;
@@ -1190,6 +1419,7 @@ pub fn mapped_page(process: Process) -> Option<Mapping> {
             Process::Second => unsafe { PROCESS_RECORDS[1].data_claim }?
                 .handle
                 .generation(),
+            Process::Dynamic(_) => return None,
         },
     })
 }
@@ -1246,6 +1476,7 @@ unsafe fn map_dynamic_user_buffer_inner(
     let (table_index, dynamic_claim) = match process {
         Process::First => (2, unsafe { PROCESS_RECORDS[0].dynamic_claim }),
         Process::Second => (5, unsafe { PROCESS_RECORDS[1].dynamic_claim }),
+        Process::Dynamic(_) => return Err(Error::Unsupported),
     };
     if dynamic_claim.is_some() {
         return Err(Error::AlreadyMapped);
@@ -1261,6 +1492,7 @@ unsafe fn map_dynamic_user_buffer_inner(
     let owner = match process {
         Process::First => sorveth_frames::FrameOwner::PROCESS_FIRST_DATA,
         Process::Second => sorveth_frames::FrameOwner::PROCESS_SECOND_DATA,
+        Process::Dynamic(_) => return Err(Error::Unsupported),
     };
     let claim = pool
         .claim_unmapped_for(page_count as u64, owner)
@@ -1333,6 +1565,7 @@ unsafe fn map_dynamic_user_buffer_inner(
     match process {
         Process::First => unsafe { PROCESS_RECORDS[0].dynamic_claim = Some(claim) },
         Process::Second => unsafe { PROCESS_RECORDS[1].dynamic_claim = Some(claim) },
+        Process::Dynamic(_) => return Err(Error::Unsupported),
     }
     Ok(Mapping {
         virtual_address: user_base(slot).ok_or(Error::VerificationFailed)? + 2 * PAGE,
@@ -1372,6 +1605,7 @@ pub unsafe fn unmap_dynamic_user_buffer(
     let (table_index, claim) = match process {
         Process::First => (2, unsafe { PROCESS_RECORDS[0].dynamic_claim }),
         Process::Second => (5, unsafe { PROCESS_RECORDS[1].dynamic_claim }),
+        Process::Dynamic(_) => return Err(Error::Unsupported),
     };
     let claim = claim.ok_or(Error::NotMapped)?;
     let expected_virtual = user_base(slot).ok_or(Error::VerificationFailed)? + 2 * PAGE;
@@ -1386,6 +1620,7 @@ pub unsafe fn unmap_dynamic_user_buffer(
     let owner = match process {
         Process::First => sorveth_frames::FrameOwner::PROCESS_FIRST_DATA,
         Process::Second => sorveth_frames::FrameOwner::PROCESS_SECOND_DATA,
+        Process::Dynamic(_) => return Err(Error::Unsupported),
     };
     let record = pool
         .claim_record_at(claim.handle.slot() as usize)
@@ -1446,6 +1681,7 @@ pub unsafe fn unmap_dynamic_user_buffer(
     match process {
         Process::First => unsafe { PROCESS_RECORDS[0].dynamic_claim = None },
         Process::Second => unsafe { PROCESS_RECORDS[1].dynamic_claim = None },
+        Process::Dynamic(_) => return Err(Error::Unsupported),
     }
     Ok(())
 }
@@ -1509,6 +1745,7 @@ pub unsafe fn verify_dynamic_user_buffer_spans(pool: &sorveth_frames::FramePool<
         let table_index = match process {
             Process::First => 2,
             Process::Second => 5,
+            Process::Dynamic(_) => return false,
         };
         let Some(tables) = process_table_frames() else {
             return false;
@@ -1527,6 +1764,7 @@ pub unsafe fn verify_dynamic_user_buffer_spans(pool: &sorveth_frames::FramePool<
         let dynamic_claim_empty = match process {
             Process::First => unsafe { PROCESS_RECORDS[0].dynamic_claim }.is_none(),
             Process::Second => unsafe { PROCESS_RECORDS[1].dynamic_claim }.is_none(),
+            Process::Dynamic(_) => false,
         };
         let pages_unchanged = pool
             .status()
@@ -1704,6 +1942,7 @@ pub unsafe fn attach_test_probe(process: Process, entry: u64) -> Result<u64, Err
     let other = match process {
         Process::First => Process::Second,
         Process::Second => Process::First,
+        Process::Dynamic(_) => return Err(Error::Unsupported),
     };
     let (other_root, foreign_slot) = process_root(other).ok_or(Error::KernelUnavailable)?;
     let kernel = crate::root::kernel_root_physical().ok_or(Error::KernelUnavailable)?;
@@ -1962,6 +2201,7 @@ pub unsafe fn checked_process_root(process: Process) -> Option<u64> {
     Some(match process {
         Process::First => root_a,
         Process::Second => root_b,
+        Process::Dynamic(_) => return None,
     })
 }
 
@@ -2003,6 +2243,7 @@ pub unsafe fn verify_readonly_copy_out_denied(process: Process) -> bool {
     let leaf = match process {
         Process::First => tables[2],
         Process::Second => tables[5],
+        Process::Dynamic(_) => return false,
     };
     let previous = match read_registered_table_word(leaf, 0) {
         Some(entry) => entry,
@@ -2062,6 +2303,7 @@ pub unsafe fn walk_process_user_range(
     let owned = match process {
         Process::First => [root, tables[0], tables[1], tables[2]],
         Process::Second => [root, tables[3], tables[4], tables[5]],
+        Process::Dynamic(_) => return Err(WalkError::InvalidRoot),
     };
 
     // Deny any entry outside this process's audited four-frame whitelist,
@@ -2244,7 +2486,8 @@ unsafe fn map_private_pages_inner(
         if MAPPED.load(Ordering::Acquire) {
             return Err(Error::AlreadyMapped);
         }
-        if unsafe { PROCESS_RECORDS[0].dynamic_claim }.is_some()
+        if unsafe { PROCESS_RECORDS[2..].iter().any(|r| r.root_claim.is_some()) }
+            || unsafe { PROCESS_RECORDS[0].dynamic_claim }.is_some()
             || unsafe { PROCESS_RECORDS[1].dynamic_claim }.is_some()
         {
             return Err(Error::ProcessMappingsStillActive);
@@ -2618,7 +2861,8 @@ pub unsafe fn teardown_private_pages(pool: &sorveth_frames::FramePool<256>) -> R
         if active & ADDRESS_MASK != kernel || flags & (1 << 9) != 0 {
             return Err(Error::KernelUnavailable);
         }
-        if unsafe { PROCESS_RECORDS[0].dynamic_claim }.is_some()
+        if unsafe { PROCESS_RECORDS[2..].iter().any(|r| r.root_claim.is_some()) }
+            || unsafe { PROCESS_RECORDS[0].dynamic_claim }.is_some()
             || unsafe { PROCESS_RECORDS[1].dynamic_claim }.is_some()
         {
             return Err(Error::ProcessMappingsStillActive);
@@ -2839,7 +3083,8 @@ pub unsafe fn teardown_address_spaces(pool: &sorveth_frames::FramePool<256>) -> 
         {
             return Err(Error::RootReferenceUnavailable);
         }
-        if unsafe { PROCESS_RECORDS[0].dynamic_claim }.is_some()
+        if unsafe { PROCESS_RECORDS[2..].iter().any(|r| r.root_claim.is_some()) }
+            || unsafe { PROCESS_RECORDS[0].dynamic_claim }.is_some()
             || unsafe { PROCESS_RECORDS[1].dynamic_claim }.is_some()
         {
             return Err(Error::ProcessMappingsStillActive);
