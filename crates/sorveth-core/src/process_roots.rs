@@ -3411,9 +3411,10 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn registered_table_word_policy_rejects_foreign_frames_and_oob_indices() {
-        let allowed = [
+        let mut allowed = [0u64; 33];
+        allowed[..9].copy_from_slice(&[
             0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000,
-        ];
+        ]);
         assert!(registered_table_word_allowed(0x1000, 0, &allowed));
         assert!(registered_table_word_allowed(0x9000, 511, &allowed));
         assert!(!registered_table_word_allowed(0x1000, 512, &allowed));
