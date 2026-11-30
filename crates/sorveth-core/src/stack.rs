@@ -577,7 +577,101 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     crate::serial::write_line(
         "SORVETH M2-K.3a: process mappings recreated from zeroed next-generation frames",
     );
-    #[cfg(feature = "qemu-user")]
+    #[cfg(all(
+        feature = "qemu-user",
+        not(any(
+            feature = "qemu-isolate-a",
+            feature = "qemu-isolate-b",
+            feature = "qemu-transfer-a",
+            feature = "qemu-transfer-b"
+        ))
+    ))]
+    {
+        let (allowed, foreign) = match crate::user::initialize_broker() {
+            Some(handles) => handles,
+            None => {
+                crate::serial::write_line("FATAL: task broker initialization failed");
+                crate::halt_forever();
+            }
+        };
+        // Create this root before preparing the legacy source probe, so
+        // the probe's temporary kernel-root mapping is not inherited as USER.
+        let process = match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) }
+        {
+            Ok(process) => process,
+            Err(error) => {
+                if error == crate::process_roots::Error::NoProcessSlots {
+                    crate::serial::write_line("FATAL: dynamic user process root table is full");
+                } else if error == crate::process_roots::Error::FrameUnavailable {
+                    crate::serial::write_line("FATAL: dynamic user process root frame unavailable");
+                } else if error == crate::process_roots::Error::VerificationFailed {
+                    crate::serial::write_line(
+                        "FATAL: dynamic user process root generation check failed",
+                    );
+                } else {
+                    crate::serial::write_line("FATAL: dynamic user process root creation failed");
+                }
+                crate::halt_forever();
+            }
+        };
+        let probe = match crate::root::prepare_user_probe(&crate::FRAME_POOL, allowed, foreign) {
+            Ok(probe) => probe,
+            Err(_) => {
+                crate::serial::write_line("FATAL: ring-3 user probe image unavailable");
+                crate::halt_forever();
+            }
+        };
+        let code = unsafe { core::slice::from_raw_parts(probe.entry as *const u8, probe.code_len) };
+        let code_mapping = match unsafe {
+            crate::process_roots::map_dynamic_process_code_page(process, code, &crate::FRAME_POOL)
+        } {
+            Ok(mapping) => mapping,
+            Err(_) => {
+                crate::serial::write_line("FATAL: dynamic RX user code mapping failed");
+                crate::halt_forever();
+            }
+        };
+        let stack_mapping = match unsafe {
+            crate::process_roots::map_dynamic_process_stack_page(process, &crate::FRAME_POOL)
+        } {
+            Ok(mapping) => mapping,
+            Err(_) => {
+                crate::serial::write_line("FATAL: dynamic RW/NX user stack mapping failed");
+                crate::halt_forever();
+            }
+        };
+        let (cs, ss) = match crate::tss::user_selectors() {
+            Some(selectors) => selectors,
+            None => {
+                crate::serial::write_line("FATAL: ring-3 selectors not loaded");
+                crate::halt_forever();
+            }
+        };
+        if !crate::interrupts::install_user_gateway() {
+            crate::serial::write_line("FATAL: ring-3 trap gateway unavailable");
+            crate::halt_forever();
+        }
+        crate::serial::write_line("SORVETH M2-K.3r: dynamic RX code and RW/NX stack mapped");
+        unsafe {
+            crate::address_scheduler::enter_dynamic_user_process(
+                process,
+                code_mapping.virtual_address,
+                stack_mapping.virtual_address + 4096 - 16,
+                cs,
+                ss,
+            )
+        }
+    }
+
+    #[cfg(all(
+        feature = "qemu-user",
+        any(
+            feature = "qemu-isolate-a",
+            feature = "qemu-isolate-b",
+            feature = "qemu-transfer-a",
+            feature = "qemu-transfer-b"
+        )
+    ))]
     {
         #[cfg(any(feature = "qemu-transfer-a", feature = "qemu-transfer-b"))]
         let (allowed, foreign) = match crate::transfer::initialize() {

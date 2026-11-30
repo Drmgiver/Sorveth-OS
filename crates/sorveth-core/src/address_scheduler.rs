@@ -222,6 +222,57 @@ impl<const N: usize> AddressScheduler<N> {
     }
 }
 
+/// Enter the baseline QEMU user probe through an audited dynamic process root.
+/// The temporary scheduler derives the root from a generation-safe task binding;
+/// the user code cannot choose a CR3 or process identity.
+#[cfg(all(feature = "qemu-user", target_arch = "x86_64"))]
+pub(crate) unsafe fn enter_dynamic_user_process(
+    process: Process,
+    entry: u64,
+    stack: u64,
+    cs: u16,
+    ss: u16,
+) -> ! {
+    let kernel = match crate::root::kernel_root_physical() {
+        Some(root) => root,
+        None => {
+            crate::serial::write_line("FATAL: dynamic user process has no kernel root");
+            crate::halt_forever();
+        }
+    };
+    let mut scheduler = AddressScheduler::<1>::new();
+    let task = match scheduler.spawn(ObjectId(0x1_3f0), process) {
+        Ok(task) => task,
+        Err(_) => {
+            crate::serial::write_line("FATAL: dynamic user task could not be registered");
+            crate::halt_forever();
+        }
+    };
+    let selected = match scheduler.authorize(task, |identity| unsafe {
+        process_roots::checked_process_root_identity(identity)
+    }) {
+        Ok(selected) => selected,
+        Err(_) => {
+            crate::serial::write_line("FATAL: dynamic user task root failed authorization");
+            crate::halt_forever();
+        }
+    };
+    if selected.task != task || selected.identity.process() != process {
+        crate::serial::write_line("FATAL: dynamic user task binding mismatch");
+        crate::halt_forever();
+    }
+    let _root_guard =
+        match unsafe { KernelRootGuard::enter(kernel, selected.root, selected.identity) } {
+            Ok(guard) => guard,
+            Err(_) => {
+                crate::serial::write_line("FATAL: dynamic user root activation failed");
+                crate::halt_forever();
+            }
+        };
+    crate::serial::write_line("SORVETH M2-K.3r: scheduler authorized dynamic process root");
+    unsafe { crate::user::enter(entry, stack, cs, ss) }
+}
+
 /// Run a QEMU-only bootstrap test of the kernel scheduler and CR3 switching.
 /// Independent USER RW/NX data pages must have been installed by M2-I.2.
 /// This returns with Sorveth's kernel root active on success or error.

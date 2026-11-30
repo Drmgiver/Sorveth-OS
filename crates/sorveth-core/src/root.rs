@@ -1235,6 +1235,7 @@ fn build_isolation_probe() -> Result<ProbeProgram, Error> {
 pub struct UserProbe {
     pub entry: u64,
     pub stack: u64,
+    pub code_len: usize,
 }
 
 /// Isolated from all existing high-half kernel mappings. This builds a new
@@ -1404,6 +1405,7 @@ pub fn prepare_user_probe(
         Ok(UserProbe {
             entry,
             stack: user_stack,
+            code_len: code_bytes.len,
         })
     }
     #[cfg(not(target_arch = "x86_64"))]
