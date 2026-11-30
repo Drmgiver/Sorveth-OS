@@ -413,10 +413,8 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
         return Err(Error::HardwareMismatch);
     }
 
-    let mapping = unsafe {
-        process_roots::map_dynamic_process_page(process, &crate::FRAME_POOL)
-    }
-    .map_err(|_| Error::MissingAddressSpace)?;
+    let mapping = unsafe { process_roots::map_dynamic_process_page(process, &crate::FRAME_POOL) }
+        .map_err(|_| Error::MissingAddressSpace)?;
     if mapping.page_count != 1
         || mapping.virtual_address & 4095 != 0
         || process_roots::mapped_page(process) != Some(mapping)
@@ -431,16 +429,10 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
         || unsafe { process_roots::retire_process_root(process, &crate::FRAME_POOL) }
             != Err(process_roots::Error::RootReferenceUnavailable)
         || unsafe {
-            process_roots::unmap_dynamic_process_page(
-                process,
-                mapping,
-                &crate::FRAME_POOL,
-            )
+            process_roots::unmap_dynamic_process_page(process, mapping, &crate::FRAME_POOL)
         } != Err(process_roots::Error::RootReferenceUnavailable)
         || scheduler
-            .authorize(task, |id| {
-                process_roots::checked_process_root_identity(id)
-            })?
+            .authorize(task, |id| process_roots::checked_process_root_identity(id))?
             .root
             != root
     {
@@ -448,11 +440,13 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     }
 
     {
-        let _guard = unsafe { KernelRootGuard::enter(
-            crate::root::kernel_root_physical().ok_or(Error::MissingAddressSpace)?,
-            root,
-            old,
-        ) }?;
+        let _guard = unsafe {
+            KernelRootGuard::enter(
+                crate::root::kernel_root_physical().ok_or(Error::MissingAddressSpace)?,
+                root,
+                old,
+            )
+        }?;
         let address = mapping.virtual_address as *mut u64;
         unsafe {
             core::ptr::write_volatile(address, 0x5356_5448_4d33_0001);
@@ -466,10 +460,8 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     if process_roots::root_reference_count(process) != Some(1) {
         return Err(Error::RootReferenceUnavailable);
     }
-    unsafe {
-        process_roots::unmap_dynamic_process_page(process, mapping, &crate::FRAME_POOL)
-    }
-    .map_err(|_| Error::RootReferenceUnavailable)?;
+    unsafe { process_roots::unmap_dynamic_process_page(process, mapping, &crate::FRAME_POOL) }
+        .map_err(|_| Error::RootReferenceUnavailable)?;
     if process_roots::mapped_page(process).is_some()
         || unsafe { process_roots::checked_process_root(process) }.is_some()
     {
