@@ -394,6 +394,41 @@ pub unsafe fn verify_scheduled_switches() -> Result<(), Error> {
     Ok(())
 }
 
+
+/// Verify dynamic root creation, scheduler pinning, retirement and stale identity.
+pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
+ let pages=crate::FRAME_POOL.status().map_err(|_|Error::RootReferenceUnavailable)?.available_pages;
+ let count=crate::FRAME_POOL.claim_count().map_err(|_|Error::RootReferenceUnavailable)?;
+ let process=unsafe{process_roots::create_process_root(&crate::FRAME_POOL)}.map_err(|_|Error::MissingAddressSpace)?;
+ let (root,_)=process_roots::process_root(process).ok_or(Error::MissingAddressSpace)?;
+ let old=process_roots::process_identity(process).ok_or(Error::MissingAddressSpace)?;
+ if root==crate::root::kernel_root_physical().ok_or(Error::MissingAddressSpace)?
+  ||process_roots::process_root_for_identity(old).map(|v|v.0)!=Some(root){return Err(Error::HardwareMismatch);}
+ let mut scheduler=AddressScheduler::<1>::new();
+ let task=scheduler.spawn(ObjectId(0x1_501),process)?;
+ if process_roots::root_reference_count(process)!=Some(2)
+  ||unsafe{process_roots::retire_process_root(process,&crate::FRAME_POOL)}!=Err(process_roots::Error::RootReferenceUnavailable)
+  ||scheduler.authorize(task,|id|process_roots::process_root_for_identity(id).map(|v|v.0))?.root!=root{
+   return Err(Error::RootReferenceUnavailable);
+ }
+ scheduler.exit(task)?;
+ if process_roots::root_reference_count(process)!=Some(1){return Err(Error::RootReferenceUnavailable);}
+ unsafe{process_roots::retire_process_root(process,&crate::FRAME_POOL)}.map_err(|_|Error::RootReferenceUnavailable)?;
+ if process_roots::process_root(process).is_some()||process_roots::process_root_for_identity(old).is_some(){return Err(Error::HardwareMismatch);}
+ let replacement=unsafe{process_roots::create_process_root(&crate::FRAME_POOL)}.map_err(|_|Error::MissingAddressSpace)?;
+ let new=process_roots::process_identity(replacement).ok_or(Error::MissingAddressSpace)?;
+ if replacement!=process||new==old||process_roots::process_root_for_identity(old).is_some()
+  ||process_roots::process_root_for_identity(new).map(|v|v.0)!=process_roots::process_root(replacement).map(|v|v.0){
+  return Err(Error::HardwareMismatch);
+ }
+ unsafe{process_roots::retire_process_root(replacement,&crate::FRAME_POOL)}.map_err(|_|Error::RootReferenceUnavailable)?;
+ if crate::FRAME_POOL.status().map_err(|_|Error::RootReferenceUnavailable)?.available_pages!=pages
+  ||crate::FRAME_POOL.claim_count().map_err(|_|Error::RootReferenceUnavailable)?!=count{
+   return Err(Error::RootReferenceUnavailable);
+ }
+ Ok(())
+}
+
 /// A second QEMU-only negative acceptance proof: blocked, exited,
 /// generation-stale or corrupted task/root mappings cannot be activated.
 /// The deliberately damaged inactive PML4 entry is restored before CR3
