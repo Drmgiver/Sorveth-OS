@@ -99,6 +99,7 @@ fn object(process: Process) -> ObjectId {
     match process {
         Process::First => OBJECT_A,
         Process::Second => OBJECT_B,
+        Process::Dynamic(_) => unreachable!("transfer fixture only supports bootstrap processes"),
     }
 }
 
