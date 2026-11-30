@@ -859,17 +859,27 @@ pub unsafe fn map_dynamic_process_stack_page(
         (0..512).all(|i| ptr::read_volatile((window as *const u64).add(i)) == 0)
     });
     if !matches!(initialized, Ok(true)) {
-        unsafe { rollback_dynamic_claim(pool, claim, owner, 0)?; }
+        unsafe {
+            rollback_dynamic_claim(pool, claim, owner, 0)?;
+        }
         return Err(Error::PageTableStorageUnavailable);
     }
     if !matches!(pool.retain_mapping(claim.handle, owner), Ok(1)) {
-        unsafe { rollback_dynamic_claim(pool, claim, owner, 0)?; }
+        unsafe {
+            rollback_dynamic_claim(pool, claim, owner, 0)?;
+        }
         return Err(Error::VerificationFailed);
     }
-    unsafe { PROCESS_RECORDS[index].stack_claim = Some(claim); }
+    unsafe {
+        PROCESS_RECORDS[index].stack_claim = Some(claim);
+    }
     if write_registered_table_word(pt.span.start, 1, claim.span.start | USER_DATA_FLAGS).is_none() {
-        unsafe { PROCESS_RECORDS[index].stack_claim = None; }
-        unsafe { rollback_dynamic_claim(pool, claim, owner, 1)?; }
+        unsafe {
+            PROCESS_RECORDS[index].stack_claim = None;
+        }
+        unsafe {
+            rollback_dynamic_claim(pool, claim, owner, 1)?;
+        }
         return Err(Error::PageTableStorageUnavailable);
     }
     compiler_fence(Ordering::SeqCst);
@@ -932,12 +942,13 @@ pub unsafe fn unmap_dynamic_process_stack_page(
     {
         return Err(Error::VerificationFailed);
     }
-    write_registered_table_word(pt.span.start, 1, 0)
-        .ok_or(Error::PageTableStorageUnavailable)?;
+    write_registered_table_word(pt.span.start, 1, 0).ok_or(Error::PageTableStorageUnavailable)?;
     compiler_fence(Ordering::SeqCst);
     asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
     asm!("mov cr3, {}", in(reg) kernel, options(nostack, preserves_flags));
-    unsafe { PROCESS_RECORDS[index].stack_claim = None; }
+    unsafe {
+        PROCESS_RECORDS[index].stack_claim = None;
+    }
     unsafe {
         rollback_dynamic_claim(
             pool,
