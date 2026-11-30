@@ -493,11 +493,7 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     }
     let code = [0x90, 0x90, 0xeb, 0xfc];
     let code_mapping = unsafe {
-        process_roots::map_dynamic_process_code_page(
-            replacement,
-            &code,
-            &crate::FRAME_POOL,
-        )
+        process_roots::map_dynamic_process_code_page(replacement, &code, &crate::FRAME_POOL)
     }
     .map_err(|_| Error::MissingAddressSpace)?;
     if process_roots::mapped_page(replacement) != Some(code_mapping)
@@ -517,19 +513,14 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
                 new,
             )
         }?;
-        let observed = unsafe {
-            core::ptr::read_volatile(code_mapping.virtual_address as *const u8)
-        };
+        let observed =
+            unsafe { core::ptr::read_volatile(code_mapping.virtual_address as *const u8) };
         if observed != code[0] {
             return Err(Error::HardwareMismatch);
         }
     }
     unsafe {
-        process_roots::unmap_dynamic_process_page(
-            replacement,
-            code_mapping,
-            &crate::FRAME_POOL,
-        )
+        process_roots::unmap_dynamic_process_page(replacement, code_mapping, &crate::FRAME_POOL)
     }
     .map_err(|_| Error::RootReferenceUnavailable)?;
     unsafe { process_roots::retire_process_root(replacement, &crate::FRAME_POOL) }
