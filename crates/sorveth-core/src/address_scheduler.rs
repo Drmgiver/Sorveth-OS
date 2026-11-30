@@ -416,11 +416,20 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     let mapping = unsafe { process_roots::map_dynamic_process_page(process, &crate::FRAME_POOL) }
         .map_err(|_| Error::MissingAddressSpace)?;
     crate::serial::write_line("K.3m checkpoint: private page mapped");
-    if mapping.page_count != 1
-        || mapping.virtual_address & 4095 != 0
-        || process_roots::mapped_page(process) != Some(mapping)
-        || unsafe { process_roots::checked_process_root(process) } != Some(root)
-    {
+    if mapping.page_count != 1 {
+        crate::serial::write_line("K.3m failed: page count");
+        return Err(Error::HardwareMismatch);
+    }
+    if mapping.virtual_address & 4095 != 0 {
+        crate::serial::write_line("K.3m failed: virtual alignment");
+        return Err(Error::HardwareMismatch);
+    }
+    if process_roots::mapped_page(process) != Some(mapping) {
+        crate::serial::write_line("K.3m failed: mapping descriptor");
+        return Err(Error::HardwareMismatch);
+    }
+    if unsafe { process_roots::checked_process_root(process) } != Some(root) {
+        crate::serial::write_line("K.3m failed: audited page table");
         return Err(Error::HardwareMismatch);
     }
 
