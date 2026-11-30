@@ -59,7 +59,10 @@ pub struct Layout {
 }
 
 fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at.checked_add(1)?)?]))
+    Some(u16::from_le_bytes([
+        *bytes.get(at)?,
+        *bytes.get(at.checked_add(1)?)?,
+    ]))
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -85,7 +88,9 @@ fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
 }
 
 fn round_up_page(value: u64) -> Option<u64> {
-    value.checked_add(PAGE_SIZE - 1).map(|value| value & !(PAGE_SIZE - 1))
+    value
+        .checked_add(PAGE_SIZE - 1)
+        .map(|value| value & !(PAGE_SIZE - 1))
 }
 
 /// Validate an ELF64 little-endian x86-64 ET_EXEC image.
@@ -172,7 +177,8 @@ pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
             });
         }
         if alignment > 1
-            && (!alignment.is_power_of_two() || virtual_address % alignment != file_offset % alignment)
+            && (!alignment.is_power_of_two()
+                || virtual_address % alignment != file_offset % alignment)
         {
             return Err(Error::InvalidLoadSegment);
         }
