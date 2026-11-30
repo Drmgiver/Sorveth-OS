@@ -788,8 +788,7 @@ unsafe fn map_dynamic_process_page_inner(
     }
     if write_registered_table_word(pdpt.span.start, 0, pd.span.start | USER_TABLE_FLAGS).is_none()
         || write_registered_table_word(pd.span.start, 0, pt.span.start | USER_TABLE_FLAGS).is_none()
-        || write_registered_table_word(pt.span.start, 0, data.span.start | leaf_flags)
-            .is_none()
+        || write_registered_table_word(pt.span.start, 0, data.span.start | leaf_flags).is_none()
         || write_registered_table_word(root, slot as usize, pdpt.span.start | USER_TABLE_FLAGS)
             .is_none()
     {
