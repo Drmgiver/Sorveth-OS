@@ -518,7 +518,6 @@ pub(crate) fn root_reference_count(process: Process) -> Option<u32> {
         .map(|record| record.references())
 }
 
-
 /// Create and verify a bounded empty process root after bootstrap setup.
 /// Dynamic roots inherit supervisor mappings; user mappings remain unsupported.
 ///
@@ -527,105 +526,210 @@ pub(crate) fn root_reference_count(process: Process) -> Option<u32> {
 pub unsafe fn create_process_root(pool: &sorveth_frames::FramePool<256>) -> Result<Process, Error> {
     #[cfg(target_arch = "x86_64")]
     {
-        if !READY.load(Ordering::Acquire) { return Err(Error::KernelUnavailable); }
+        if !READY.load(Ordering::Acquire) {
+            return Err(Error::KernelUnavailable);
+        }
         let kernel = crate::root::kernel_root_physical().ok_or(Error::KernelUnavailable)?;
         let scratch = crate::root::kernel_private_address().ok_or(Error::KernelUnavailable)?;
-        let active: u64; let flags: u64;
+        let active: u64;
+        let flags: u64;
         asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
         asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
-        if active & ADDRESS_MASK != kernel || flags & (1 << 9) != 0 { return Err(Error::KernelUnavailable); }
-        let index = unsafe { (2..PROCESS_RECORD_COUNT).find(|&i|
-            PROCESS_RECORDS[i].root_claim.is_none() && PROCESS_RECORDS[i].root_physical == 0
-        ) }.ok_or(Error::NoProcessSlots)?;
-        let ordinal=index-2; let process=Process::Dynamic(ordinal as u8);
-        let claim=pool.claim_unmapped_for(1,sorveth_frames::FrameOwner::PROCESS_ROOTS)
-            .map_err(|_|Error::FrameUnavailable)?;
-        if let Some(previous)=unsafe{RETIRED_DYNAMIC_ROOT_CLAIMS[ordinal]} {
-            if previous.span.start!=claim.span.start
-                || previous.handle.generation().checked_add(1)!=Some(claim.handle.generation()) {
-                unsafe{rollback_process_root_claims(pool,[Some(claim),None])?};
+        if active & ADDRESS_MASK != kernel || flags & (1 << 9) != 0 {
+            return Err(Error::KernelUnavailable);
+        }
+        let index = unsafe {
+            (2..PROCESS_RECORD_COUNT).find(|&i| {
+                PROCESS_RECORDS[i].root_claim.is_none() && PROCESS_RECORDS[i].root_physical == 0
+            })
+        }
+        .ok_or(Error::NoProcessSlots)?;
+        let ordinal = index - 2;
+        let process = Process::Dynamic(ordinal as u8);
+        let claim = pool
+            .claim_unmapped_for(1, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?;
+        if let Some(previous) = unsafe { RETIRED_DYNAMIC_ROOT_CLAIMS[ordinal] } {
+            if previous.span.start != claim.span.start
+                || previous.handle.generation().checked_add(1) != Some(claim.handle.generation())
+            {
+                unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
                 return Err(Error::VerificationFailed);
             }
         }
-        let mut entries=[0u64;512];
-        if crate::root::with_physical_window(kernel,|window|{
-            let src=window as *const u64;
-            for(i,e)in entries.iter_mut().enumerate(){*e=supervisor_entry(ptr::read_volatile(src.add(i)));}
-        }).is_err(){
-            unsafe{rollback_process_root_claims(pool,[Some(claim),None])?};
+        let mut entries = [0u64; 512];
+        if crate::root::with_physical_window(kernel, |window| {
+            let src = window as *const u64;
+            for (i, e) in entries.iter_mut().enumerate() {
+                *e = supervisor_entry(ptr::read_volatile(src.add(i)));
+            }
+        })
+        .is_err()
+        {
+            unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
             return Err(Error::PageTableStorageUnavailable);
         }
-        let slot=match (1..256).rev().find(|&candidate|entries[candidate]&PRESENT==0
-            && !unsafe{PROCESS_RECORDS.iter().any(|r|r.root_claim.is_some()&&r.slot as usize==candidate)}) {
-            Some(v)=>v,None=>{unsafe{rollback_process_root_claims(pool,[Some(claim),None])?};return Err(Error::PrivateSlotsUnavailable);}
+        let slot = match (1..256).rev().find(|&candidate| {
+            entries[candidate] & PRESENT == 0
+                && !unsafe {
+                    PROCESS_RECORDS
+                        .iter()
+                        .any(|r| r.root_claim.is_some() && r.slot as usize == candidate)
+                }
+        }) {
+            Some(v) => v,
+            None => {
+                unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+                return Err(Error::PrivateSlotsUnavailable);
+            }
         };
-        let initialized=match crate::root::with_physical_window(claim.span.start,|window|{
-            let dst=window as *mut u64;
-            for(i,e)in entries.iter().enumerate(){ptr::write_volatile(dst.add(i),*e);}
-            (0..512).all(|i|{let got=ptr::read_volatile(dst.add(i));got==entries[i]&&(got&PRESENT==0||got&USER==0)})
-        }){
-            Ok(v)=>v,Err(_)=>{unsafe{rollback_process_root_claims(pool,[Some(claim),None])?};return Err(Error::PageTableStorageUnavailable);}
+        let initialized = match crate::root::with_physical_window(claim.span.start, |window| {
+            let dst = window as *mut u64;
+            for (i, e) in entries.iter().enumerate() {
+                ptr::write_volatile(dst.add(i), *e);
+            }
+            (0..512).all(|i| {
+                let got = ptr::read_volatile(dst.add(i));
+                got == entries[i] && (got & PRESENT == 0 || got & USER == 0)
+            })
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+                return Err(Error::PageTableStorageUnavailable);
+            }
         };
-        if !initialized{unsafe{rollback_process_root_claims(pool,[Some(claim),None])?};return Err(Error::VerificationFailed);}
-        let expected=ptr::read_volatile(scratch as *const u64);
+        if !initialized {
+            unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+            return Err(Error::VerificationFailed);
+        }
+        let expected = ptr::read_volatile(scratch as *const u64);
         asm!("mov cr3, {}",in(reg)claim.span.start,options(nostack,preserves_flags));
-        let mut observed:u64;asm!("mov {}, cr3",out(reg)observed,options(nomem,nostack,preserves_flags));
-        let verified=observed&ADDRESS_MASK==claim.span.start&&ptr::read_volatile(scratch as *const u64)==expected;
+        let mut observed: u64;
+        asm!("mov {}, cr3",out(reg)observed,options(nomem,nostack,preserves_flags));
+        let verified = observed & ADDRESS_MASK == claim.span.start
+            && ptr::read_volatile(scratch as *const u64) == expected;
         asm!("mov cr3, {}",in(reg)kernel,options(nostack,preserves_flags));
         asm!("mov {}, cr3",out(reg)observed,options(nomem,nostack,preserves_flags));
-        if !verified||observed&ADDRESS_MASK!=kernel||ptr::read_volatile(scratch as *const u64)!=expected{
-            unsafe{rollback_process_root_claims(pool,[Some(claim),None])?};return Err(Error::VerificationFailed);
+        if !verified
+            || observed & ADDRESS_MASK != kernel
+            || ptr::read_volatile(scratch as *const u64) != expected
+        {
+            unsafe { rollback_process_root_claims(pool, [Some(claim), None])? };
+            return Err(Error::VerificationFailed);
         }
-        unsafe{PROCESS_RECORDS[index]=ProcessRecord{root_physical:claim.span.start,slot:slot as u16,
-            root_claim:Some(claim),data_frame:0,data_generation:PROCESS_RECORDS[index].data_generation,
-            data_claim:None,dynamic_claim:None};}
+        unsafe {
+            PROCESS_RECORDS[index] = ProcessRecord {
+                root_physical: claim.span.start,
+                slot: slot as u16,
+                root_claim: Some(claim),
+                data_frame: 0,
+                data_generation: PROCESS_RECORDS[index].data_generation,
+                data_claim: None,
+                dynamic_claim: None,
+            };
+        }
         Ok(process)
     }
-    #[cfg(not(target_arch="x86_64"))]
-    {let _=pool;Err(Error::Unsupported)}
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = pool;
+        Err(Error::Unsupported)
+    }
 }
 
 /// Retire one empty dynamic process root after all scheduler references exit.
-pub unsafe fn retire_process_root(process:Process,pool:&sorveth_frames::FramePool<256>)->Result<(),Error>{
-    #[cfg(target_arch="x86_64")]
+pub unsafe fn retire_process_root(
+    process: Process,
+    pool: &sorveth_frames::FramePool<256>,
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
     {
-        let index=process_index(process).ok_or(Error::NoProcessSlots)?;
-        if index<2||!READY.load(Ordering::Acquire){return Err(Error::KernelUnavailable);}
-        let kernel=crate::root::kernel_root_physical().ok_or(Error::KernelUnavailable)?;
-        let active:u64;let flags:u64;
+        let index = process_index(process).ok_or(Error::NoProcessSlots)?;
+        if index < 2 || !READY.load(Ordering::Acquire) {
+            return Err(Error::KernelUnavailable);
+        }
+        let kernel = crate::root::kernel_root_physical().ok_or(Error::KernelUnavailable)?;
+        let active: u64;
+        let flags: u64;
         asm!("mov {}, cr3",out(reg)active,options(nomem,nostack,preserves_flags));
         asm!("pushfq","pop {}",out(reg)flags,options(preserves_flags));
-        if active&ADDRESS_MASK!=kernel||flags&(1<<9)!=0{return Err(Error::KernelUnavailable);}
-        let record=unsafe{PROCESS_RECORDS[index]};let claim=record.root_claim.ok_or(Error::RootReferenceUnavailable)?;
-        let ordinal=index-2;
-        if record.root_physical!=claim.span.start||record.slot==0||record.data_claim.is_some()||record.dynamic_claim.is_some(){
+        if active & ADDRESS_MASK != kernel || flags & (1 << 9) != 0 {
+            return Err(Error::KernelUnavailable);
+        }
+        let record = unsafe { PROCESS_RECORDS[index] };
+        let claim = record.root_claim.ok_or(Error::RootReferenceUnavailable)?;
+        let ordinal = index - 2;
+        if record.root_physical != claim.span.start
+            || record.slot == 0
+            || record.data_claim.is_some()
+            || record.dynamic_claim.is_some()
+        {
             return Err(Error::ProcessMappingsStillActive);
         }
-        let empty=crate::root::with_physical_window(record.root_physical,|w|
-            ptr::read_volatile((w as *const u64).add(record.slot as usize))==0
-        ).map_err(|_|Error::PageTableStorageUnavailable)?;
-        if !empty{return Err(Error::ProcessMappingsStillActive);}
-        let fr=pool.claim_record_at(claim.handle.slot() as usize).map_err(|_|Error::FrameUnavailable)?.ok_or(Error::FrameUnavailable)?;
-        if fr.generation()!=claim.handle.generation()||fr.owner()!=sorveth_frames::FrameOwner::PROCESS_ROOTS
-            ||fr.span()!=claim.span||fr.references()!=1||fr.mappings()!=0||fr.is_quarantined(){
+        let empty = crate::root::with_physical_window(record.root_physical, |w| {
+            ptr::read_volatile((w as *const u64).add(record.slot as usize)) == 0
+        })
+        .map_err(|_| Error::PageTableStorageUnavailable)?;
+        if !empty {
+            return Err(Error::ProcessMappingsStillActive);
+        }
+        let fr = pool
+            .claim_record_at(claim.handle.slot() as usize)
+            .map_err(|_| Error::FrameUnavailable)?
+            .ok_or(Error::FrameUnavailable)?;
+        if fr.generation() != claim.handle.generation()
+            || fr.owner() != sorveth_frames::FrameOwner::PROCESS_ROOTS
+            || fr.span() != claim.span
+            || fr.references() != 1
+            || fr.mappings() != 0
+            || fr.is_quarantined()
+        {
             return Err(Error::RootReferenceUnavailable);
         }
-        let pages=pool.status().map_err(|_|Error::FrameUnavailable)?.available_pages;
-        let count=pool.claim_count().map_err(|_|Error::FrameUnavailable)?;
-        unsafe{PROCESS_RECORDS[index].root_physical=0;PROCESS_RECORDS[index].slot=0;PROCESS_RECORDS[index].root_claim=None;}
-        if pool.release_claim_reference(claim.handle,sorveth_frames::FrameOwner::PROCESS_ROOTS).map_err(|_|Error::FrameUnavailable)?!=0{
+        let pages = pool
+            .status()
+            .map_err(|_| Error::FrameUnavailable)?
+            .available_pages;
+        let count = pool.claim_count().map_err(|_| Error::FrameUnavailable)?;
+        unsafe {
+            PROCESS_RECORDS[index].root_physical = 0;
+            PROCESS_RECORDS[index].slot = 0;
+            PROCESS_RECORDS[index].root_claim = None;
+        }
+        if pool
+            .release_claim_reference(claim.handle, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?
+            != 0
+        {
             return Err(Error::RootReferenceUnavailable);
         }
-        let ticket=pool.begin_quarantine(claim.handle,sorveth_frames::FrameOwner::PROCESS_ROOTS).map_err(|_|Error::FrameUnavailable)?;
-        crate::root::zero_quarantined_span(pool,ticket,sorveth_frames::FrameOwner::PROCESS_ROOTS).map_err(|_|Error::FrameUnavailable)?;
-        if pool.status().map_err(|_|Error::FrameUnavailable)?.available_pages!=pages.checked_add(1).ok_or(Error::VerificationFailed)?
-            ||pool.claim_count().map_err(|_|Error::FrameUnavailable)?!=count.checked_sub(1).ok_or(Error::VerificationFailed)?
-            ||process_root(process).is_some(){return Err(Error::VerificationFailed);}
-        unsafe{RETIRED_DYNAMIC_ROOT_CLAIMS[ordinal]=Some(claim);}
+        let ticket = pool
+            .begin_quarantine(claim.handle, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?;
+        crate::root::zero_quarantined_span(pool, ticket, sorveth_frames::FrameOwner::PROCESS_ROOTS)
+            .map_err(|_| Error::FrameUnavailable)?;
+        if pool
+            .status()
+            .map_err(|_| Error::FrameUnavailable)?
+            .available_pages
+            != pages.checked_add(1).ok_or(Error::VerificationFailed)?
+            || pool.claim_count().map_err(|_| Error::FrameUnavailable)?
+                != count.checked_sub(1).ok_or(Error::VerificationFailed)?
+            || process_root(process).is_some()
+        {
+            return Err(Error::VerificationFailed);
+        }
+        unsafe {
+            RETIRED_DYNAMIC_ROOT_CLAIMS[ordinal] = Some(claim);
+        }
         Ok(())
     }
-    #[cfg(not(target_arch="x86_64"))]
-    {let _=(process,pool);Err(Error::Unsupported)}
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (process, pool);
+        Err(Error::Unsupported)
+    }
 }
 
 /// Retire both bootstrap roots after all address-space mappings have been
