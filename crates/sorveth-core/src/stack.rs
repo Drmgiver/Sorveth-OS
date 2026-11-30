@@ -596,14 +596,14 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
         };
         // Create this root before preparing the legacy source probe, so
         // the probe's temporary kernel-root mapping is not inherited as USER.
-        let process =
-            match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) } {
-                Ok(process) => process,
-                Err(_) => {
-                    crate::serial::write_line("FATAL: dynamic user process root creation failed");
-                    crate::halt_forever();
-                }
-            };
+        let process = match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) }
+        {
+            Ok(process) => process,
+            Err(_) => {
+                crate::serial::write_line("FATAL: dynamic user process root creation failed");
+                crate::halt_forever();
+            }
+        };
         let probe = match crate::root::prepare_user_probe(&crate::FRAME_POOL, allowed, foreign) {
             Ok(probe) => probe,
             Err(_) => {
