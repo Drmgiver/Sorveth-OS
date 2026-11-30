@@ -92,6 +92,7 @@ impl FrameOwner {
     pub const PROCESS_PAGE_TABLES: Self = Self(8);
     pub const PROCESS_ROOTS: Self = Self(9);
     pub const PROCESS_DYNAMIC_DATA: Self = Self(10);
+    pub const PROCESS_DYNAMIC_STACK: Self = Self(11);
 
     pub const fn new(id: u64) -> Self {
         Self(id)
