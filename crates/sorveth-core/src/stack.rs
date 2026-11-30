@@ -458,7 +458,7 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
         crate::halt_forever();
     }
     crate::serial::write_line(
-        "SORVETH M2-K.3l: bounded dynamic roots create, pin, retire and reject stale identities",
+        "SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page",
     );
     if unsafe { crate::address_scheduler::verify_lifecycle_hardening() }.is_err() {
         crate::serial::write_line("FATAL: task address-space lifecycle guards failed");

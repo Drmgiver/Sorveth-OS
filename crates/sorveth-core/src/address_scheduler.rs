@@ -412,23 +412,65 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     {
         return Err(Error::HardwareMismatch);
     }
+
+    let mapping = unsafe { process_roots::map_dynamic_process_page(process, &crate::FRAME_POOL) }
+        .map_err(|_| Error::MissingAddressSpace)?;
+    if mapping.page_count != 1 {
+        return Err(Error::HardwareMismatch);
+    }
+    if mapping.virtual_address & 4095 != 0 {
+        return Err(Error::HardwareMismatch);
+    }
+    if process_roots::mapped_page(process) != Some(mapping) {
+        return Err(Error::HardwareMismatch);
+    }
+    if unsafe { process_roots::checked_process_root(process) } != Some(root) {
+        return Err(Error::HardwareMismatch);
+    }
+
     let mut scheduler = AddressScheduler::<1>::new();
     let task = scheduler.spawn(ObjectId(0x1_501), process)?;
     if process_roots::root_reference_count(process) != Some(2)
         || unsafe { process_roots::retire_process_root(process, &crate::FRAME_POOL) }
-            != Err(process_roots::Error::RootReferenceUnavailable)
+            != Err(process_roots::Error::ProcessMappingsStillActive)
+        || unsafe {
+            process_roots::unmap_dynamic_process_page(process, mapping, &crate::FRAME_POOL)
+        } != Err(process_roots::Error::RootReferenceUnavailable)
         || scheduler
-            .authorize(task, |id| {
-                process_roots::process_root_for_identity(id).map(|v| v.0)
-            })?
+            .authorize(task, |id| process_roots::checked_process_root_identity(id))?
             .root
             != root
     {
         return Err(Error::RootReferenceUnavailable);
     }
+
+    {
+        let _guard = unsafe {
+            KernelRootGuard::enter(
+                crate::root::kernel_root_physical().ok_or(Error::MissingAddressSpace)?,
+                root,
+                old,
+            )
+        }?;
+        let address = mapping.virtual_address as *mut u64;
+        unsafe {
+            core::ptr::write_volatile(address, 0x5356_5448_4d33_0001);
+            if core::ptr::read_volatile(address) != 0x5356_5448_4d33_0001 {
+                return Err(Error::HardwareMismatch);
+            }
+        }
+    }
+
     scheduler.exit(task)?;
     if process_roots::root_reference_count(process) != Some(1) {
         return Err(Error::RootReferenceUnavailable);
+    }
+    unsafe { process_roots::unmap_dynamic_process_page(process, mapping, &crate::FRAME_POOL) }
+        .map_err(|_| Error::RootReferenceUnavailable)?;
+    if process_roots::mapped_page(process).is_some()
+        || unsafe { process_roots::checked_process_root(process) }.is_some()
+    {
+        return Err(Error::HardwareMismatch);
     }
     unsafe { process_roots::retire_process_root(process, &crate::FRAME_POOL) }
         .map_err(|_| Error::RootReferenceUnavailable)?;
@@ -437,6 +479,7 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     {
         return Err(Error::HardwareMismatch);
     }
+
     let replacement = unsafe { process_roots::create_process_root(&crate::FRAME_POOL) }
         .map_err(|_| Error::MissingAddressSpace)?;
     let new = process_roots::process_identity(replacement).ok_or(Error::MissingAddressSpace)?;
