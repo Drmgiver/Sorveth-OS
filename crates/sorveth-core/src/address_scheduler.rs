@@ -261,13 +261,14 @@ pub(crate) unsafe fn enter_dynamic_user_process(
         crate::serial::write_line("FATAL: dynamic user task binding mismatch");
         crate::halt_forever();
     }
-    let _root_guard = match unsafe { KernelRootGuard::enter(kernel, selected.root, selected.identity) } {
-        Ok(guard) => guard,
-        Err(_) => {
-            crate::serial::write_line("FATAL: dynamic user root activation failed");
-            crate::halt_forever();
-        }
-    };
+    let _root_guard =
+        match unsafe { KernelRootGuard::enter(kernel, selected.root, selected.identity) } {
+            Ok(guard) => guard,
+            Err(_) => {
+                crate::serial::write_line("FATAL: dynamic user root activation failed");
+                crate::halt_forever();
+            }
+        };
     crate::serial::write_line("SORVETH M2-K.3r: scheduler authorized dynamic process root");
     unsafe { crate::user::enter(entry, stack, cs, ss) }
 }
