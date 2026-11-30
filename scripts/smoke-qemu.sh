@@ -326,9 +326,10 @@ for marker in \
   'SORVETH M2-K.1c: owned process paging-table construction verified' \
   'SORVETH M2-K.1c: self-mapped kernel paging table verified' \
   'SORVETH M2-K.1b: user copy via owned frame window verified' \
-  'Sorveth ring-3 probe: user mappings and trap ready' \
-  'SORVETH M2-K.1d: owned ring-3 code stack and paging verified' \
+  'SORVETH M2-K.3r: dynamic RX code and RW/NX stack mapped' \
+  'SORVETH M2-K.3r: scheduler authorized dynamic process root' \
   'Sorveth ring-3 syscall: entered kernel from user mode' \
+  'SORVETH M2-K.3r: dynamic process entered CPL3' \
   'SORVETH RING3 ROUNDTRIP: verified' \
   'SORVETH EXCEPTION: PAGE FAULT' \
   'SORVETH TASK-SCOPED SYSCALL: capability checks verified' \
@@ -467,7 +468,6 @@ for side in a b; do
   'SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page' \
   'SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page' \
   'SORVETH M2-K.3q: dynamic roots pair an RX code page with a writable NX stack page' \
-  'SORVETH M2-K.3r: dynamic process entered CPL3' \
   'SORVETH M2-K.1d: user-copy integrity verified through owned frame aliases' \
   'SORVETH M2-K.1d: scheduler owned-frame audit and restored root denial verified' \
   'SORVETH M2-K.1d: live supervisor code stack IDT TSS mappings audited' \
