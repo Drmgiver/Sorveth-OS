@@ -545,6 +545,13 @@ pub extern "efiapi" fn sorveth_user_int80_rust(
     if number == 7 && USER_TRAP_PHASE.load(Ordering::Acquire) == 0 {
         USER_TRAP_PHASE.store(1, Ordering::Release);
         crate::serial::write_line("Sorveth ring-3 syscall: entered kernel from user mode");
+        #[cfg(not(any(
+            feature = "qemu-isolate-a",
+            feature = "qemu-isolate-b",
+            feature = "qemu-transfer-a",
+            feature = "qemu-transfer-b"
+        )))]
+        crate::serial::write_line("SORVETH M2-K.3r: dynamic process entered CPL3");
         return 0x5356_5246;
     }
     if number == 8 && USER_TRAP_PHASE.load(Ordering::Acquire) == 1 {
