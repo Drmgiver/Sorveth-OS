@@ -438,7 +438,7 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     let task = scheduler.spawn(ObjectId(0x1_501), process)?;
     if process_roots::root_reference_count(process) != Some(2)
         || unsafe { process_roots::retire_process_root(process, &crate::FRAME_POOL) }
-            != Err(process_roots::Error::RootReferenceUnavailable)
+            != Err(process_roots::Error::ProcessMappingsStillActive)
         || unsafe {
             process_roots::unmap_dynamic_process_page(process, mapping, &crate::FRAME_POOL)
         } != Err(process_roots::Error::RootReferenceUnavailable)
