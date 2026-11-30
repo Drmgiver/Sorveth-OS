@@ -246,6 +246,33 @@ pub fn parse(bytes: &[u8]) -> Result<Layout, Error> {
     Ok(layout)
 }
 
+/// Populate one validated segment buffer, zero-filling its memory tail.
+///
+/// The caller supplies exactly the segment's declared memory size. The byte
+/// range is checked again so a stale or forged descriptor cannot index the
+/// image outside its file contents.
+pub fn materialize_segment(
+    image: &[u8],
+    segment: Segment,
+    destination: &mut [u8],
+) -> Result<(), Error> {
+    if destination.len() as u64 != segment.memory_size || segment.file_size > segment.memory_size {
+        return Err(Error::InvalidLoadSegment);
+    }
+    let file_end = segment
+        .file_offset
+        .checked_add(segment.file_size)
+        .ok_or(Error::FileRangeOutsideImage)?;
+    if file_end > image.len() as u64 {
+        return Err(Error::FileRangeOutsideImage);
+    }
+    let start = usize::try_from(segment.file_offset).map_err(|_| Error::FileRangeOutsideImage)?;
+    let file_size = usize::try_from(segment.file_size).map_err(|_| Error::FileRangeOutsideImage)?;
+    destination.fill(0);
+    destination[..file_size].copy_from_slice(&image[start..start + file_size]);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +327,10 @@ mod tests {
         assert_eq!(segment.file_size, 4);
         assert_eq!(segment.memory_size, PAGE_SIZE);
         assert_eq!(segment.flags, PF_R | PF_X);
+        let mut memory = [0xa5; 4096];
+        materialize_segment(&bytes, segment, &mut memory).unwrap();
+        assert_eq!(&memory[..4], &[0x90, 0x90, 0xeb, 0xfe]);
+        assert!(memory[4..].iter().all(|byte| *byte == 0));
     }
 
     #[test]
