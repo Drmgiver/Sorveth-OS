@@ -491,6 +491,38 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
     {
         return Err(Error::HardwareMismatch);
     }
+    let code = [0x90, 0x90, 0xeb, 0xfc];
+    let code_mapping = unsafe {
+        process_roots::map_dynamic_process_code_page(replacement, &code, &crate::FRAME_POOL)
+    }
+    .map_err(|_| Error::MissingAddressSpace)?;
+    if process_roots::mapped_page(replacement) != Some(code_mapping)
+        || unsafe { process_roots::checked_process_root(replacement) }
+            != process_roots::process_root(replacement).map(|v| v.0)
+    {
+        return Err(Error::HardwareMismatch);
+    }
+    {
+        let root = process_roots::process_root(replacement)
+            .ok_or(Error::MissingAddressSpace)?
+            .0;
+        let _guard = unsafe {
+            KernelRootGuard::enter(
+                crate::root::kernel_root_physical().ok_or(Error::MissingAddressSpace)?,
+                root,
+                new,
+            )
+        }?;
+        let observed =
+            unsafe { core::ptr::read_volatile(code_mapping.virtual_address as *const u8) };
+        if observed != code[0] {
+            return Err(Error::HardwareMismatch);
+        }
+    }
+    unsafe {
+        process_roots::unmap_dynamic_process_page(replacement, code_mapping, &crate::FRAME_POOL)
+    }
+    .map_err(|_| Error::RootReferenceUnavailable)?;
     unsafe { process_roots::retire_process_root(replacement, &crate::FRAME_POOL) }
         .map_err(|_| Error::RootReferenceUnavailable)?;
     if crate::FRAME_POOL

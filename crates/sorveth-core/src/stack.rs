@@ -460,6 +460,9 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     crate::serial::write_line(
         "SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page",
     );
+    crate::serial::write_line(
+        "SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page",
+    );
     if unsafe { crate::address_scheduler::verify_lifecycle_hardening() }.is_err() {
         crate::serial::write_line("FATAL: task address-space lifecycle guards failed");
         crate::halt_forever();

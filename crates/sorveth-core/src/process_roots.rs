@@ -33,6 +33,8 @@ const USER_TABLE_FLAGS: u64 = PRESENT | WRITE | USER;
 #[cfg(target_arch = "x86_64")]
 const USER_DATA_FLAGS: u64 = USER_TABLE_FLAGS | NO_EXECUTE;
 #[cfg(target_arch = "x86_64")]
+const USER_CODE_FLAGS: u64 = PRESENT | USER;
+#[cfg(target_arch = "x86_64")]
 const ACCESSED: u64 = 1 << 5;
 #[cfg(target_arch = "x86_64")]
 const DIRTY: u64 = 1 << 6;
@@ -57,6 +59,7 @@ struct ProcessRecord {
     data_frame: u64,
     data_generation: u64,
     data_claim: Option<sorveth_frames::OwnedSpan>,
+    data_flags: u64,
     dynamic_claim: Option<sorveth_frames::OwnedSpan>,
     user_table_claims: [Option<sorveth_frames::OwnedSpan>; 3],
 }
@@ -68,6 +71,7 @@ const EMPTY_PROCESS_RECORD: ProcessRecord = ProcessRecord {
     data_frame: 0,
     data_generation: 0,
     data_claim: None,
+    data_flags: 0,
     dynamic_claim: None,
     user_table_claims: [None; 3],
 };
@@ -354,6 +358,7 @@ pub unsafe fn prepare_and_verify(pool: &sorveth_frames::FramePool<256>) -> Resul
                 data_frame: previous_records[0].data_frame,
                 data_generation: previous_records[0].data_generation,
                 data_claim: None,
+                data_flags: 0,
                 dynamic_claim: None,
                 user_table_claims: [None; 3],
             };
@@ -364,6 +369,7 @@ pub unsafe fn prepare_and_verify(pool: &sorveth_frames::FramePool<256>) -> Resul
                 data_frame: previous_records[1].data_frame,
                 data_generation: previous_records[1].data_generation,
                 data_claim: None,
+                data_flags: 0,
                 dynamic_claim: None,
                 user_table_claims: [None; 3],
             };
@@ -630,6 +636,7 @@ pub unsafe fn create_process_root(pool: &sorveth_frames::FramePool<256>) -> Resu
                 data_frame: 0,
                 data_generation: PROCESS_RECORDS[index].data_generation,
                 data_claim: None,
+                data_flags: 0,
                 dynamic_claim: None,
                 user_table_claims: [None; 3],
             };
@@ -648,8 +655,35 @@ pub unsafe fn create_process_root(pool: &sorveth_frames::FramePool<256>) -> Resu
 /// # Safety
 /// Kernel CR3 active, IRQs masked, one CPU, and no task bound to this root.
 #[cfg(target_arch = "x86_64")]
+/// Map one dynamic RW/NX data page for the kernel-side process probe.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn map_dynamic_process_page(
     process: Process,
+    pool: &sorveth_frames::FramePool<256>,
+) -> Result<Mapping, Error> {
+    unsafe { map_dynamic_process_page_inner(process, &[], USER_DATA_FLAGS, pool) }
+}
+
+/// Copy up to one page of bytes into a dynamic user RX page.
+///
+/// The resulting leaf is user-readable and executable, but not writable. The
+/// page remains owned by the process until it is unmapped after tasks exit.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn map_dynamic_process_code_page(
+    process: Process,
+    code: &[u8],
+    pool: &sorveth_frames::FramePool<256>,
+) -> Result<Mapping, Error> {
+    if code.is_empty() || code.len() > PAGE as usize {
+        return Err(Error::VerificationFailed);
+    }
+    unsafe { map_dynamic_process_page_inner(process, code, USER_CODE_FLAGS, pool) }
+}
+
+unsafe fn map_dynamic_process_page_inner(
+    process: Process,
+    initial_bytes: &[u8],
+    leaf_flags: u64,
     pool: &sorveth_frames::FramePool<256>,
 ) -> Result<Mapping, Error> {
     use sorveth_frames::FrameOwner;
@@ -665,6 +699,11 @@ pub unsafe fn map_dynamic_process_page(
     asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
     if active & ADDRESS_MASK != kernel || flags & (1 << 9) != 0 {
         return Err(Error::KernelUnavailable);
+    }
+    if initial_bytes.len() > PAGE as usize
+        || !matches!(leaf_flags, USER_DATA_FLAGS | USER_CODE_FLAGS)
+    {
+        return Err(Error::VerificationFailed);
     }
     let (root, slot) = process_root(process).ok_or(Error::KernelUnavailable)?;
     if unsafe {
@@ -724,6 +763,17 @@ pub unsafe fn map_dynamic_process_page(
     let [Some(pdpt), Some(pd), Some(pt), Some(data)] = claims else {
         return Err(Error::VerificationFailed);
     };
+    if !initial_bytes.is_empty()
+        && crate::root::with_physical_window(data.span.start, |window| unsafe {
+            ptr::copy_nonoverlapping(initial_bytes.as_ptr(), window, initial_bytes.len());
+        })
+        .is_err()
+    {
+        unsafe {
+            rollback_dynamic_process_claims(pool, claims, owners)?;
+        }
+        return Err(Error::FrameUnavailable);
+    }
     unsafe {
         PROCESS_RECORDS[index].user_table_claims = [Some(pdpt), Some(pd), Some(pt)];
     }
@@ -731,12 +781,14 @@ pub unsafe fn map_dynamic_process_page(
         PROCESS_RECORDS[index].data_claim = Some(data);
     }
     unsafe {
+        PROCESS_RECORDS[index].data_flags = leaf_flags;
+    }
+    unsafe {
         PROCESS_RECORDS[index].data_frame = data.span.start;
     }
     if write_registered_table_word(pdpt.span.start, 0, pd.span.start | USER_TABLE_FLAGS).is_none()
         || write_registered_table_word(pd.span.start, 0, pt.span.start | USER_TABLE_FLAGS).is_none()
-        || write_registered_table_word(pt.span.start, 0, data.span.start | USER_DATA_FLAGS)
-            .is_none()
+        || write_registered_table_word(pt.span.start, 0, data.span.start | leaf_flags).is_none()
         || write_registered_table_word(root, slot as usize, pdpt.span.start | USER_TABLE_FLAGS)
             .is_none()
     {
@@ -744,6 +796,7 @@ pub unsafe fn map_dynamic_process_page(
         unsafe {
             PROCESS_RECORDS[index].user_table_claims = [None; 3];
             PROCESS_RECORDS[index].data_claim = None;
+            PROCESS_RECORDS[index].data_flags = 0;
             PROCESS_RECORDS[index].data_frame = 0;
         }
         unsafe {
@@ -799,7 +852,7 @@ pub unsafe fn unmap_dynamic_process_page(
         || !matches!(read_registered_table_word(pd.span.start, 0),
             Some(entry) if entry_matches(entry, pt.span.start | USER_TABLE_FLAGS, false))
         || !matches!(read_registered_table_word(pt.span.start, 0),
-            Some(entry) if entry_matches(entry, data.span.start | USER_DATA_FLAGS, true))
+            Some(entry) if entry_matches(entry, data.span.start | record.data_flags, true))
     {
         return Err(Error::VerificationFailed);
     }
@@ -831,6 +884,7 @@ pub unsafe fn unmap_dynamic_process_page(
     unsafe {
         PROCESS_RECORDS[index].user_table_claims = [None; 3];
         PROCESS_RECORDS[index].data_claim = None;
+        PROCESS_RECORDS[index].data_flags = 0;
         PROCESS_RECORDS[index].data_frame = 0;
     }
     unsafe {
@@ -888,6 +942,7 @@ pub unsafe fn retire_process_root(
         if record.root_physical != claim.span.start
             || record.slot == 0
             || record.data_claim.is_some()
+            || record.data_flags != 0
             || record.dynamic_claim.is_some()
             || record.user_table_claims.iter().any(Option::is_some)
         {
@@ -2475,6 +2530,7 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
         || page.virtual_address != user_base(slot)?
         || page.page_count != 1
         || page.generation != data_claim.handle.generation()
+        || !matches!(record.data_flags, USER_DATA_FLAGS | USER_CODE_FLAGS)
     {
         return None;
     }
@@ -2512,7 +2568,7 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
         (root, slot as usize, pdpt | USER_TABLE_FLAGS, false),
         (pdpt, 0, pd | USER_TABLE_FLAGS, false),
         (pd, 0, pt | USER_TABLE_FLAGS, false),
-        (pt, 0, data_claim.span.start | USER_DATA_FLAGS, true),
+        (pt, 0, data_claim.span.start | record.data_flags, true),
     ];
     for (table, entry, value, leaf) in expected {
         let actual = unsafe { read_registered_table_word(table, entry)? };
