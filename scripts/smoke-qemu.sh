@@ -133,6 +133,7 @@ for marker in \
   'SORVETH M2-K.3h: stale process-root identities rejected after generation change' \
   'SORVETH M2-K.3k: multiple tasks share a process root; teardown waits for all tasks' \
   'SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page' \
+  'SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page' \
   'SORVETH M2-K.1d: user-copy integrity verified through owned frame aliases' \
   'SORVETH M2-K.1d: scheduler owned-frame audit and restored root denial verified' \
   'SORVETH M2-K.1d: live supervisor code stack IDT TSS mappings audited' \
@@ -219,6 +220,7 @@ for marker in \
   'SORVETH M2-K.3h: stale process-root identities rejected after generation change' \
   'SORVETH M2-K.3k: multiple tasks share a process root; teardown waits for all tasks' \
   'SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page' \
+  'SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page' \
   'SORVETH M2-K.1d: user-copy integrity verified through owned frame aliases' \
   'SORVETH M2-K.1d: scheduler owned-frame audit and restored root denial verified' \
   'SORVETH M2-K.1d: live supervisor code stack IDT TSS mappings audited' \
@@ -299,6 +301,7 @@ for marker in \
   'SORVETH M2-K.3h: stale process-root identities rejected after generation change' \
   'SORVETH M2-K.3k: multiple tasks share a process root; teardown waits for all tasks' \
   'SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page' \
+  'SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page' \
   'SORVETH M2-K.1d: user-copy integrity verified through owned frame aliases' \
   'SORVETH M2-K.1d: scheduler owned-frame audit and restored root denial verified' \
   'SORVETH M2-K.1d: live supervisor code stack IDT TSS mappings audited' \
@@ -381,6 +384,7 @@ for side in a b; do
     'SORVETH M2-K.3h: stale process-root identities rejected after generation change' \
   'SORVETH M2-K.3k: multiple tasks share a process root; teardown waits for all tasks' \
   'SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page' \
+  'SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page' \
   'SORVETH M2-K.1d: user-copy integrity verified through owned frame aliases' \
   'SORVETH M2-K.1d: scheduler owned-frame audit and restored root denial verified' \
   'SORVETH M2-K.1d: live supervisor code stack IDT TSS mappings audited' \
@@ -457,6 +461,7 @@ for side in a b; do
     'SORVETH M2-K.3h: stale process-root identities rejected after generation change' \
   'SORVETH M2-K.3k: multiple tasks share a process root; teardown waits for all tasks' \
   'SORVETH M2-K.3m: dynamic roots map, audit, access and retire one private user page' \
+  'SORVETH M2-K.3p: dynamic roots map and audit one private read-execute code page' \
   'SORVETH M2-K.1d: user-copy integrity verified through owned frame aliases' \
   'SORVETH M2-K.1d: scheduler owned-frame audit and restored root denial verified' \
   'SORVETH M2-K.1d: live supervisor code stack IDT TSS mappings audited' \
