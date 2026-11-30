@@ -496,6 +496,9 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
         process_roots::map_dynamic_process_code_page(replacement, &code, &crate::FRAME_POOL)
     }
     .map_err(|_| Error::MissingAddressSpace)?;
+    let stack_mapping =
+        unsafe { process_roots::map_dynamic_process_stack_page(replacement, &crate::FRAME_POOL) }
+            .map_err(|_| Error::MissingAddressSpace)?;
     if process_roots::mapped_page(replacement) != Some(code_mapping)
         || unsafe { process_roots::checked_process_root(replacement) }
             != process_roots::process_root(replacement).map(|v| v.0)
@@ -515,10 +518,26 @@ pub unsafe fn verify_dynamic_process_roots() -> Result<(), Error> {
         }?;
         let observed =
             unsafe { core::ptr::read_volatile(code_mapping.virtual_address as *const u8) };
+        let stack_word = 0x5356_5354_4143_4b31u64;
+        let stack_address = stack_mapping.virtual_address + 4096 - 8;
+        unsafe {
+            core::ptr::write_volatile(stack_address as *mut u64, stack_word);
+            if core::ptr::read_volatile(stack_address as *const u64) != stack_word {
+                return Err(Error::HardwareMismatch);
+            }
+        }
         if observed != code[0] {
             return Err(Error::HardwareMismatch);
         }
     }
+    unsafe {
+        process_roots::unmap_dynamic_process_stack_page(
+            replacement,
+            stack_mapping,
+            &crate::FRAME_POOL,
+        )
+    }
+    .map_err(|_| Error::RootReferenceUnavailable)?;
     unsafe {
         process_roots::unmap_dynamic_process_page(replacement, code_mapping, &crate::FRAME_POOL)
     }
