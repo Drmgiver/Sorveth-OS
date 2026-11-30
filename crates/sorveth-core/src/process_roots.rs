@@ -693,6 +693,8 @@ pub unsafe fn map_dynamic_process_page(
             (0..512).all(|i| ptr::read_volatile((window as *const u64).add(i)) == 0)
         });
         if !matches!(initialized, Ok(true)) {
+            unsafe { rollback_dynamic_claim(pool, claim, owners[n], 0)?; }
+            claims[n] = None;
             unsafe { rollback_dynamic_process_claims(pool, claims, owners)?; }
             return Err(Error::PageTableStorageUnavailable);
         }
