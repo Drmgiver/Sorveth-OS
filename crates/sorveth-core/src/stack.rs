@@ -599,8 +599,16 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
         let process = match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) }
         {
             Ok(process) => process,
-            Err(_) => {
-                crate::serial::write_line("FATAL: dynamic user process root creation failed");
+            Err(error) => {
+                if error == crate::process_roots::Error::NoProcessSlots {
+                    crate::serial::write_line("FATAL: dynamic user process root table is full");
+                } else if error == crate::process_roots::Error::FrameUnavailable {
+                    crate::serial::write_line("FATAL: dynamic user process root frame unavailable");
+                } else if error == crate::process_roots::Error::VerificationFailed {
+                    crate::serial::write_line("FATAL: dynamic user process root generation check failed");
+                } else {
+                    crate::serial::write_line("FATAL: dynamic user process root creation failed");
+                }
                 crate::halt_forever();
             }
         };
