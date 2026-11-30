@@ -2478,6 +2478,7 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
     {
         return None;
     }
+    crate::serial::write_line("K.3m audit: metadata passed");
     let tables = [pdpt_claim, pd_claim, pt_claim];
     for claim in tables {
         let frame = crate::FRAME_POOL
@@ -2493,6 +2494,7 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
             return None;
         }
     }
+    crate::serial::write_line("K.3m audit: page-table claims passed");
     let data = crate::FRAME_POOL
         .claim_record_at(data_claim.handle.slot() as usize)
         .ok()??;
@@ -2505,6 +2507,7 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
     {
         return None;
     }
+    crate::serial::write_line("K.3m audit: data claim passed");
     let pdpt = pdpt_claim.span.start;
     let pd = pd_claim.span.start;
     let pt = pt_claim.span.start;
@@ -2514,10 +2517,17 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
         (pd, 0, pt | USER_TABLE_FLAGS, false),
         (pt, 0, data_claim.span.start | USER_DATA_FLAGS, true),
     ];
-    for (table, entry, value, leaf) in expected {
+    for (n, (table, entry, value, leaf)) in expected.into_iter().enumerate() {
         let actual = unsafe { read_registered_table_word(table, entry)? };
         if !entry_matches(actual, value, leaf) {
+            crate::serial::write_line("K.3m audit: page-table entry mismatch");
             return None;
+        }
+        match n {
+            0 => crate::serial::write_line("K.3m audit: root entry passed"),
+            1 => crate::serial::write_line("K.3m audit: PDPT entry passed"),
+            2 => crate::serial::write_line("K.3m audit: PD entry passed"),
+            _ => crate::serial::write_line("K.3m audit: leaf entry passed"),
         }
     }
     Some(root)
