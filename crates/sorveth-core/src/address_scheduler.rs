@@ -226,13 +226,14 @@ impl<const N: usize> AddressScheduler<N> {
 /// The temporary scheduler derives the root from a generation-safe task binding;
 /// the user code cannot choose a CR3 or process identity.
 #[cfg(all(feature = "qemu-user", target_arch = "x86_64"))]
-pub(crate) unsafe fn enter_dynamic_user_process(
+pub(crate) unsafe fn run_dynamic_user_process(
     process: Process,
-    entry: u64,
-    stack: u64,
+    code: process_roots::Mapping,
+    stack: process_roots::Mapping,
+    code_len: usize,
     cs: u16,
     ss: u16,
-) -> ! {
+) -> Result<(), Error> {
     let kernel = match crate::root::kernel_root_physical() {
         Some(root) => root,
         None => {
@@ -261,7 +262,7 @@ pub(crate) unsafe fn enter_dynamic_user_process(
         crate::serial::write_line("FATAL: dynamic user task binding mismatch");
         crate::halt_forever();
     }
-    let _root_guard =
+    let root_guard =
         match unsafe { KernelRootGuard::enter(kernel, selected.root, selected.identity) } {
             Ok(guard) => guard,
             Err(_) => {
@@ -270,7 +271,51 @@ pub(crate) unsafe fn enter_dynamic_user_process(
             }
         };
     crate::serial::write_line("SORVETH M2-K.3r: scheduler authorized dynamic process root");
-    unsafe { crate::user::enter(entry, stack, cs, ss) }
+    // The bounded probe ends in MOV RAX,[RAX]; JMP $, five bytes total.
+    let fault_rip = code
+        .virtual_address
+        .checked_add(code_len.checked_sub(5).ok_or(Error::HardwareMismatch)? as u64)
+        .ok_or(Error::HardwareMismatch)?;
+    let returned = unsafe {
+        crate::interrupts::run_returnable_user_probe(
+            code.virtual_address,
+            stack.virtual_address + 4096 - 16,
+            cs,
+            ss,
+            fault_rip,
+        )
+    };
+    drop(root_guard);
+    if !returned || process_roots::root_reference_count(process) != Some(2) {
+        return Err(Error::HardwareMismatch);
+    }
+    let active: u64;
+    asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
+    if active & CR3_ADDRESS_MASK != kernel {
+        return Err(Error::HardwareMismatch);
+    }
+    crate::serial::write_line("SORVETH M2-K.3s: trusted kernel continuation restored");
+
+    if !crate::user::retire_broker_task() {
+        return Err(Error::HardwareMismatch);
+    }
+    scheduler.exit(task)?;
+    if scheduler.lookup(task).is_ok() || process_roots::root_reference_count(process) != Some(1) {
+        return Err(Error::RootReferenceUnavailable);
+    }
+    unsafe { process_roots::unmap_dynamic_process_stack_page(process, stack, &crate::FRAME_POOL) }
+        .map_err(|_| Error::RootReferenceUnavailable)?;
+    unsafe { process_roots::unmap_dynamic_process_page(process, code, &crate::FRAME_POOL) }
+        .map_err(|_| Error::RootReferenceUnavailable)?;
+    unsafe { process_roots::retire_process_root(process, &crate::FRAME_POOL) }
+        .map_err(|_| Error::RootReferenceUnavailable)?;
+    if process_roots::process_root(process).is_some()
+        || process_roots::process_root_for_identity(selected.identity).is_some()
+    {
+        return Err(Error::HardwareMismatch);
+    }
+    crate::serial::write_line("SORVETH M2-K.3s: task and dynamic root retired");
+    Ok(())
 }
 
 /// Run a QEMU-only bootstrap test of the kernel scheduler and CR3 switching.

@@ -976,9 +976,9 @@ static mut USER_PT: RootPage = RootPage([0; 512]);
 /// stub. Every expected result is compared *inside* user mode. A mismatch
 /// loops forever and cannot produce the QEMU success marker.
 #[cfg(feature = "qemu-user")]
-struct ProbeProgram {
-    bytes: [u8; 2048],
-    len: usize,
+pub(crate) struct ProbeProgram {
+    pub(crate) bytes: [u8; 2048],
+    pub(crate) len: usize,
     fault_recovery: Option<(usize, usize)>,
 }
 
@@ -1049,7 +1049,11 @@ impl ProbeProgram {
 }
 
 #[cfg(feature = "qemu-user")]
-fn build_probe(allowed: u64, foreign: u64, protected: u64) -> Result<ProbeProgram, Error> {
+pub(crate) fn build_probe(
+    allowed: u64,
+    foreign: u64,
+    protected: u64,
+) -> Result<ProbeProgram, Error> {
     use sorveth_broker::{REPLY_DENIED, SYS_RESOURCE_READ, SYS_RESOURCE_WRITE};
     let mut program = ProbeProgram::new();
     program.trap(7, 0x5356_5246)?; // first legacy test handshake
