@@ -430,7 +430,9 @@ pub extern "efiapi" fn sorveth_exception_page_fault_rust(
             let expected = EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire);
             if expected != 0 && frame.cs & 3 == 3 && frame.rip == expected {
                 EXPECTED_USER_FAULT_RIP.store(0, Ordering::Release);
-                crate::serial::write_line("SORVETH TASK-SCOPED SYSCALL: capability checks verified");
+                crate::serial::write_line(
+                    "SORVETH TASK-SCOPED SYSCALL: capability checks verified",
+                );
                 crate::serial::write_line("SORVETH USER KERNEL-MEMORY DENIAL: verified");
                 return true;
             }
