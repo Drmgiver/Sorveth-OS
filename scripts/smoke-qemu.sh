@@ -334,7 +334,10 @@ for marker in \
   'SORVETH EXCEPTION: PAGE FAULT' \
   'SORVETH TASK-SCOPED SYSCALL: capability checks verified' \
   'Sorveth page fault IST1: active' \
-  'SORVETH USER KERNEL-MEMORY DENIAL: verified'; do
+  'SORVETH USER KERNEL-MEMORY DENIAL: verified' \
+  'SORVETH M2-K.3s: trusted kernel continuation restored' \
+  'SORVETH M2-K.3s: task and dynamic root retired' \
+  'SORVETH M2-K.3s: process frame ledger restored'; do
   if ! grep -Fq "$marker" "$TMP/user-serial.log"; then
     echo "QEMU ring-3 test failed: missing marker: $marker" >&2
     exit 1
