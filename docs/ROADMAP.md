@@ -677,3 +677,18 @@ launcher, or preemptive scheduler. It uses one fixed test image, a temporary
 kernel task binding, a single CPU with interrupts disabled, and inherited
 supervisor mappings. Dynamic process teardown after user execution and
 production fault recovery remain future work.
+
+## M2-K.3s — Return and reclaim the fixed dynamic user probe
+
+The baseline probe is emitted directly into its process-owned executable
+page, without permanent legacy user mappings. Only the expected CPL3
+protection fault at the fixed instruction and address can resume the
+one-shot trusted kernel continuation. The exception handler returns on
+IST1 before assembly restores the saved supervisor stack and nonvolatile
+integer registers. The scheduler guard then restores kernel CR3, the
+broker revokes the test task, and the generation-bound scheduler binding
+is removed. Stack, executable page, private page tables and root are
+reclaimed in order through the existing zeroed quarantine path. QEMU
+requires the allocator's page and claim counts to match their pre-launch
+values. This remains a single-CPU fixed integer-only probe, not a general
+fault recovery, arbitrary process context switch, or production loader.
