@@ -980,6 +980,7 @@ pub(crate) struct ProbeProgram {
     pub(crate) bytes: [u8; 2048],
     pub(crate) len: usize,
     fault_recovery: Option<(usize, usize)>,
+    pub(crate) exit_probe_offsets: Option<(usize, usize)>,
 }
 
 #[cfg(feature = "qemu-user")]
@@ -989,6 +990,7 @@ impl ProbeProgram {
             bytes: [0; 2048],
             len: 0,
             fault_recovery: None,
+            exit_probe_offsets: None,
         }
     }
 
@@ -1073,7 +1075,16 @@ pub(crate) fn build_probe(
 
     program.emit(&[0x48, 0xb8])?; // movabs rax, protected high-half address
     program.emit(&protected.to_le_bytes())?;
-    program.emit(&[0x48, 0x8b, 0x00, 0xeb, 0xfe])?; // read then spin
+    let fault_offset = program.len;
+    // Read then spin; only the trusted kernel continuation selects the next entry.
+    program.emit(&[0x48, 0x8b, 0x00, 0xeb, 0xfe])?;
+
+    let exit_offset = program.len;
+    program.set_rdx(0)?; // successful exit status
+    program.set_rax(crate::interrupts::SYS_PROBE_EXIT as u32)?;
+    program.int80()?;
+    program.emit(&[0xeb, 0xfe])?; // returning to user mode would fail the test
+    program.exit_probe_offsets = Some((fault_offset, exit_offset));
     Ok(program)
 }
 

@@ -71,6 +71,12 @@ static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
 static RETURNABLE_RSP: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
 static EXPECTED_USER_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "qemu-user")]
+pub(crate) const SYS_PROBE_EXIT: u64 = 0x1000;
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+static EXPECTED_USER_EXIT_RIP: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+static USER_EXIT_RETURN: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
@@ -97,6 +103,7 @@ sorveth_returnable_user_entry:
     push rcx
     iretq
 
+.global sorveth_returnable_user_resume
 sorveth_returnable_user_resume:
     mov rax, [rip + {returnable_rsp}]
     test rax, rax
@@ -468,6 +475,36 @@ pub(crate) unsafe fn run_returnable_user_probe(
         && EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire) == 0
 }
 
+/// Enter only the kernel-selected exit stub after the protection-fault proof.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+pub(crate) unsafe fn run_returnable_user_exit(
+    entry: u64,
+    stack: u64,
+    cs: u16,
+    ss: u16,
+    exit_rip: u64,
+) -> bool {
+    extern "efiapi" {
+        fn sorveth_returnable_user_entry(entry: u64, stack: u64, cs: u64, ss: u64) -> u64;
+    }
+    if exit_rip == 0
+        || RETURNABLE_RSP.load(Ordering::Acquire) != 0
+        || EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire) != 0
+        || USER_EXIT_RETURN.load(Ordering::Acquire) != 0
+        || USER_TRAP_PHASE.load(Ordering::Acquire) != 2
+        || USER_BROKER_CALLS.load(Ordering::Acquire) != 4
+        || EXPECTED_USER_EXIT_RIP
+            .compare_exchange(0, exit_rip, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    (unsafe { sorveth_returnable_user_entry(entry, stack, cs as u64, ss as u64) == 1 })
+        && RETURNABLE_RSP.load(Ordering::Acquire) == 0
+        && EXPECTED_USER_EXIT_RIP.load(Ordering::Acquire) == 0
+        && USER_EXIT_RETURN.load(Ordering::Acquire) == 0
+}
+
 #[cfg(feature = "qemu-fault")]
 pub unsafe fn run_controlled_page_fault_probe(address: u64) -> bool {
     unsafe { sorveth_controlled_fault_probe(address) == 1 }
@@ -544,10 +581,17 @@ sorveth_user_int80_entry:
     mov r8, [rbx + 32]
     mov r9, [rbx + 24]
     mov r10, [rbx + 16]
+    mov r11, [rbx + 64]
     and rsp, -16
     sub rsp, 48
     mov [rsp + 32], r10
+    mov [rsp + 40], r11
     call sorveth_user_int80_rust
+    cmp qword ptr [rip + {user_exit_return}], 0
+    je 5f
+    mov qword ptr [rip + {user_exit_return}], 0
+    jmp sorveth_returnable_user_resume
+5:
     mov [rbx + 48], rax
     mov rsp, rbx
     pop r11
@@ -559,7 +603,8 @@ sorveth_user_int80_entry:
     pop rax
     pop rbx
     iretq
-"#
+"#,
+    user_exit_return = sym USER_EXIT_RETURN,
 );
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
@@ -600,7 +645,9 @@ pub extern "efiapi" fn sorveth_user_int80_rust(
     handle: u64,
     value: u64,
     length: u64,
+    caller_rip: u64,
 ) -> u64 {
+    let _ = caller_rip;
     if caller_cs & 3 != 3 {
         crate::serial::write_line("FATAL: ring-3 trap came from wrong privilege");
         halt_fault();
@@ -630,6 +677,30 @@ pub extern "efiapi" fn sorveth_user_int80_rust(
         }
         crate::serial::write_line("FATAL: invalid ring-3 isolation test call");
         halt_fault();
+    }
+    #[cfg(not(any(
+        feature = "qemu-isolate-a",
+        feature = "qemu-isolate-b",
+        feature = "qemu-transfer-a",
+        feature = "qemu-transfer-b"
+    )))]
+    if number == SYS_PROBE_EXIT {
+        let expected = EXPECTED_USER_EXIT_RIP.load(Ordering::Acquire);
+        if expected == 0
+            || caller_rip != expected
+            || handle != 0
+            || RETURNABLE_RSP.load(Ordering::Acquire) == 0
+            || EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire) != 0
+            || USER_TRAP_PHASE.load(Ordering::Acquire) != 2
+            || USER_BROKER_CALLS.load(Ordering::Acquire) != 4
+        {
+            crate::serial::write_line("FATAL: invalid voluntary exit request");
+            halt_fault();
+        }
+        EXPECTED_USER_EXIT_RIP.store(0, Ordering::Release);
+        USER_EXIT_RETURN.store(1, Ordering::Release);
+        crate::serial::write_line("SORVETH M2-K.3t: CPL3 voluntary exit accepted");
+        return 0;
     }
     if number == 7 && USER_TRAP_PHASE.load(Ordering::Acquire) == 0 {
         USER_TRAP_PHASE.store(1, Ordering::Release);

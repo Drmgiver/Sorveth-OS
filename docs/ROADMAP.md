@@ -692,3 +692,17 @@ reclaimed in order through the existing zeroed quarantine path. QEMU
 requires the allocator's page and claim counts to match their pre-launch
 values. This remains a single-CPU fixed integer-only probe, not a general
 fault recovery, arbitrary process context switch, or production loader.
+
+## M2-K.3t — Explicit voluntary user exit
+
+The fixed dynamic probe now has a second trusted entry stub after its
+protection-fault test. The kernel first verifies the CPL3 fault return,
+then enters the same task at that stub. A test-only INT80 exit request
+with status zero is accepted only from CPL3 at the exact armed return
+instruction, with the prior trap sequence complete. A kernel-owned
+one-shot flag diverts the syscall epilogue to the saved supervisor
+continuation rather than returning to the exiting user code. The same
+K.3s cleanup path restores kernel CR3, revokes task authority, retires
+the root and returns all owned frames. Both fault and voluntary exit
+markers are required by the baseline QEMU regression. This is not yet
+a general exit ABI, independent multi-process execution, or a scheduler.
