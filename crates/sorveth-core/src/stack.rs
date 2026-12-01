@@ -678,7 +678,10 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
             crate::serial::write_line("FATAL: dynamic process exit failed");
             crate::halt_forever();
         }
-        if crate::FRAME_POOL.status().map(|status| status.available_pages) != Ok(pages_before)
+        if crate::FRAME_POOL
+            .status()
+            .map(|status| status.available_pages)
+            != Ok(pages_before)
             || crate::FRAME_POOL.claim_count() != Ok(claims_before)
         {
             crate::serial::write_line("FATAL: dynamic process leaked physical frames");
