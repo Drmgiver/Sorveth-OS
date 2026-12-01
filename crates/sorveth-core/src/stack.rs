@@ -632,6 +632,10 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
                 crate::halt_forever();
             }
         };
+        let offsets = match probe.exit_probe_offsets {
+            Some(offsets) => offsets,
+            None => crate::halt_forever(),
+        };
         let code = &probe.bytes[..probe.len];
         let code_mapping = match unsafe {
             crate::process_roots::map_dynamic_process_code_page(process, code, &crate::FRAME_POOL)
@@ -669,6 +673,7 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
                 code_mapping,
                 stack_mapping,
                 probe.len,
+                offsets,
                 cs,
                 ss,
             )
