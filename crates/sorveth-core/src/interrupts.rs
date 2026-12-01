@@ -66,9 +66,61 @@ static mut IDT: [Gate; 256] = [Gate::EMPTY; 256];
 #[cfg(target_arch = "x86_64")]
 static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
 
+// Single-CPU, IRQ-masked bootstrap continuation; never user writable.
+#[cfg(target_arch = "x86_64")]
+static RETURNABLE_RSP: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+static EXPECTED_USER_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
+.global sorveth_returnable_user_entry
+sorveth_returnable_user_entry:
+    pushfq
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    xor eax, eax
+    mov ax, ss
+    push rax
+    mov [rip + {returnable_rsp}], rsp
+    push r9
+    push rdx
+    pushfq
+    push r8
+    push rcx
+    iretq
+
+sorveth_returnable_user_resume:
+    mov rax, [rip + {returnable_rsp}]
+    test rax, rax
+    jz 4f
+    mov qword ptr [rip + {returnable_rsp}], 0
+    mov rsp, rax
+    pop rax
+    mov ss, ax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rsi
+    pop rdi
+    pop rbp
+    pop rbx
+    popfq
+    mov eax, 1
+    ret
+4:
+    cli
+    hlt
+    jmp 4b
+
 .global sorveth_exception_breakpoint_entry
 sorveth_exception_breakpoint_entry:
     push rbx
@@ -111,6 +163,8 @@ sorveth_exception_page_fault_entry:
     and rsp, -16
     sub rsp, 32
     call sorveth_exception_page_fault_rust
+    test al, al
+    jnz sorveth_returnable_user_resume
     mov rsp, rbx
     pop r11
     pop r10
@@ -172,7 +226,8 @@ sorveth_exception_double_fault_entry:
 3:
     hlt
     jmp 3b
-"#
+"#,
+    returnable_rsp = sym RETURNABLE_RSP,
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -306,7 +361,7 @@ pub extern "efiapi" fn sorveth_exception_page_fault_rust(
     address: u64,
     error: u64,
     frame: *mut PageFaultFrame,
-) {
+) -> bool {
     crate::serial::write_line("SORVETH EXCEPTION: PAGE FAULT");
     if crate::tss::running_on_page_fault_ist() {
         crate::serial::write_line("Sorveth page fault IST1: active");
@@ -331,7 +386,7 @@ pub extern "efiapi" fn sorveth_exception_page_fault_rust(
             if frame.rip == probe && frame.cs & 3 == 0 {
                 frame.rip = sorveth_controlled_fault_resume as usize as u64;
                 crate::serial::write_line("SORVETH CONTROLLED PAGE FAULT: recovered");
-                return;
+                return false;
             }
         }
     }
@@ -347,14 +402,19 @@ pub extern "efiapi" fn sorveth_exception_page_fault_rust(
                     crate::serial::write_line(
                         "SORVETH USER PAGE FAULT: resumed at trusted recovery continuation",
                     );
-                    return;
+                    return false;
                 }
             }
         }
     }
     #[cfg(all(
         feature = "qemu-user",
-        not(any(feature = "qemu-isolate-a", feature = "qemu-isolate-b"))
+        not(any(
+            feature = "qemu-isolate-a",
+            feature = "qemu-isolate-b",
+            feature = "qemu-transfer-a",
+            feature = "qemu-transfer-b"
+        ))
     ))]
     {
         // P=1, W=0, U=1: privilege-protected supervisor mapping.
@@ -363,20 +423,47 @@ pub extern "efiapi" fn sorveth_exception_page_fault_rust(
             && crate::root::protected_kernel_address() == Some(address)
             && (error & 0x7) == 0x5
             && USER_BROKER_CALLS.load(Ordering::Acquire) == 4
+            && RETURNABLE_RSP.load(Ordering::Acquire) != 0
+            && !frame.is_null()
         {
-            crate::serial::write_line("SORVETH TASK-SCOPED SYSCALL: capability checks verified");
-            crate::serial::write_line("SORVETH USER KERNEL-MEMORY DENIAL: verified");
-            unsafe {
-                core::arch::asm!(
-                    "out dx, al",
-                    in("dx") 0xf4u16,
-                    in("al") 0x10u8,
-                    options(nomem, nostack, preserves_flags),
-                );
+            let frame = unsafe { &*frame };
+            let expected = EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire);
+            if expected != 0 && frame.cs & 3 == 3 && frame.rip == expected {
+                EXPECTED_USER_FAULT_RIP.store(0, Ordering::Release);
+                crate::serial::write_line("SORVETH TASK-SCOPED SYSCALL: capability checks verified");
+                crate::serial::write_line("SORVETH USER KERNEL-MEMORY DENIAL: verified");
+                return true;
             }
         }
     }
     halt_fault()
+}
+
+// This continuation supports only the fixed integer-only QEMU probe.
+// The EFI ABI preserves the nonvolatile SIMD registers in the Rust handlers;
+// the probe itself never touches SIMD or changes segment registers.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+pub(crate) unsafe fn run_returnable_user_probe(
+    entry: u64,
+    stack: u64,
+    cs: u16,
+    ss: u16,
+    fault_rip: u64,
+) -> bool {
+    extern "efiapi" {
+        fn sorveth_returnable_user_entry(entry: u64, stack: u64, cs: u64, ss: u64) -> u64;
+    }
+    if fault_rip == 0
+        || RETURNABLE_RSP.load(Ordering::Acquire) != 0
+        || EXPECTED_USER_FAULT_RIP
+            .compare_exchange(0, fault_rip, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    (unsafe { sorveth_returnable_user_entry(entry, stack, cs as u64, ss as u64) == 1 })
+        && RETURNABLE_RSP.load(Ordering::Acquire) == 0
+        && EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire) == 0
 }
 
 #[cfg(feature = "qemu-fault")]
