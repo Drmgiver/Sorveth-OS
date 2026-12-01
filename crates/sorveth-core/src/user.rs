@@ -112,3 +112,21 @@ pub fn dispatch(number: u64, handle: u64, value: u64) -> u64 {
         0xffff_ff01
     }
 }
+
+/// End the fixed test task's authority after the trusted kernel return.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+pub(crate) fn retire_broker_task() -> bool {
+    if !BROKER_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    let retired = unsafe {
+        match (*core::ptr::addr_of_mut!(TEST_STATE)).as_mut() {
+            Some(state) => state.broker.exit(state.current_task).is_ok(),
+            None => false,
+        }
+    };
+    if retired {
+        BROKER_READY.store(false, Ordering::Release);
+    }
+    retired
+}
