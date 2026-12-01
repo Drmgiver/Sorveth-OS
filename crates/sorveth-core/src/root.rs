@@ -1076,8 +1076,9 @@ pub(crate) fn build_probe(
     program.emit(&[0x48, 0xb8])?; // movabs rax, protected high-half address
     program.emit(&protected.to_le_bytes())?;
     let fault_offset = program.len;
-    program.emit(&[0x48, 0x8b, 0x00, 0xeb, 0xfe])?; // read then spin
-    // Only the trusted kernel continuation can select this second entry.
+    // Read then spin; only the trusted kernel continuation selects the next entry.
+    program.emit(&[0x48, 0x8b, 0x00, 0xeb, 0xfe])?;
+
     let exit_offset = program.len;
     program.set_rdx(0)?; // successful exit status
     program.set_rax(crate::interrupts::SYS_PROBE_EXIT as u32)?;
