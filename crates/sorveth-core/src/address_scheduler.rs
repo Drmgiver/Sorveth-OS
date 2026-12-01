@@ -231,6 +231,7 @@ pub(crate) unsafe fn run_dynamic_user_process(
     code: process_roots::Mapping,
     stack: process_roots::Mapping,
     code_len: usize,
+    offsets: (usize, usize),
     cs: u16,
     ss: u16,
 ) -> Result<(), Error> {
@@ -271,10 +272,25 @@ pub(crate) unsafe fn run_dynamic_user_process(
             }
         };
     crate::serial::write_line("SORVETH M2-K.3r: scheduler authorized dynamic process root");
-    // The bounded probe ends in MOV RAX,[RAX]; JMP $, five bytes total.
+    let (fault_offset, exit_offset) = offsets;
+    let exit_trap_offset = code_len.checked_sub(2).ok_or(Error::HardwareMismatch)?;
+    if fault_offset.checked_add(5) != Some(exit_offset)
+        || exit_offset.checked_add(17) != Some(exit_trap_offset)
+        || code_len > 4096
+    {
+        return Err(Error::HardwareMismatch);
+    }
     let fault_rip = code
         .virtual_address
-        .checked_add(code_len.checked_sub(5).ok_or(Error::HardwareMismatch)? as u64)
+        .checked_add(fault_offset as u64)
+        .ok_or(Error::HardwareMismatch)?;
+    let exit_entry = code
+        .virtual_address
+        .checked_add(exit_offset as u64)
+        .ok_or(Error::HardwareMismatch)?;
+    let exit_rip = code
+        .virtual_address
+        .checked_add(exit_trap_offset as u64)
         .ok_or(Error::HardwareMismatch)?;
     let returned = unsafe {
         crate::interrupts::run_returnable_user_probe(
@@ -285,8 +301,25 @@ pub(crate) unsafe fn run_dynamic_user_process(
             fault_rip,
         )
     };
+    if !returned {
+        return Err(Error::HardwareMismatch);
+    }
+    crate::serial::write_line("SORVETH M2-K.3t: protection fault returned to supervisor");
+    // A second bounded entry of the same task exercises voluntary exit,
+    // independently of the previous protection-fault return.
+    if !unsafe {
+        crate::interrupts::run_returnable_user_exit(
+            exit_entry,
+            stack.virtual_address + 4096 - 16,
+            cs,
+            ss,
+            exit_rip,
+        )
+    } {
+        return Err(Error::HardwareMismatch);
+    }
     drop(root_guard);
-    if !returned || process_roots::root_reference_count(process) != Some(2) {
+    if process_roots::root_reference_count(process) != Some(2) {
         return Err(Error::HardwareMismatch);
     }
     let active: u64;
@@ -295,6 +328,7 @@ pub(crate) unsafe fn run_dynamic_user_process(
         return Err(Error::HardwareMismatch);
     }
     crate::serial::write_line("SORVETH M2-K.3s: trusted kernel continuation restored");
+    crate::serial::write_line("SORVETH M2-K.3t: voluntary exit restored kernel CR3");
 
     if !crate::user::retire_broker_task() {
         return Err(Error::HardwareMismatch);
