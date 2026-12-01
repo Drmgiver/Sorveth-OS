@@ -594,8 +594,15 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
                 crate::halt_forever();
             }
         };
-        // Create this root before preparing the legacy source probe, so
-        // the probe's temporary kernel-root mapping is not inherited as USER.
+        // Snapshot the allocator before the process owns any frames.
+        let pages_before = match crate::FRAME_POOL.status() {
+            Ok(status) => status.available_pages,
+            Err(_) => crate::halt_forever(),
+        };
+        let claims_before = match crate::FRAME_POOL.claim_count() {
+            Ok(count) => count,
+            Err(_) => crate::halt_forever(),
+        };
         let process = match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) }
         {
             Ok(process) => process,
@@ -614,14 +621,18 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
                 crate::halt_forever();
             }
         };
-        let probe = match crate::root::prepare_user_probe(&crate::FRAME_POOL, allowed, foreign) {
+        let protected = match crate::root::protected_kernel_address() {
+            Some(address) => address,
+            None => crate::halt_forever(),
+        };
+        let probe = match crate::root::build_probe(allowed, foreign, protected) {
             Ok(probe) => probe,
             Err(_) => {
                 crate::serial::write_line("FATAL: ring-3 user probe image unavailable");
                 crate::halt_forever();
             }
         };
-        let code = unsafe { core::slice::from_raw_parts(probe.entry as *const u8, probe.code_len) };
+        let code = &probe.bytes[..probe.len];
         let code_mapping = match unsafe {
             crate::process_roots::map_dynamic_process_code_page(process, code, &crate::FRAME_POOL)
         } {
@@ -652,15 +663,37 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
             crate::halt_forever();
         }
         crate::serial::write_line("SORVETH M2-K.3r: dynamic RX code and RW/NX stack mapped");
-        unsafe {
-            crate::address_scheduler::enter_dynamic_user_process(
+        if unsafe {
+            crate::address_scheduler::run_dynamic_user_process(
                 process,
-                code_mapping.virtual_address,
-                stack_mapping.virtual_address + 4096 - 16,
+                code_mapping,
+                stack_mapping,
+                probe.len,
                 cs,
                 ss,
             )
         }
+        .is_err()
+        {
+            crate::serial::write_line("FATAL: dynamic process exit failed");
+            crate::halt_forever();
+        }
+        if crate::FRAME_POOL.status().map(|status| status.available_pages) != Ok(pages_before)
+            || crate::FRAME_POOL.claim_count() != Ok(claims_before)
+        {
+            crate::serial::write_line("FATAL: dynamic process leaked physical frames");
+            crate::halt_forever();
+        }
+        crate::serial::write_line("SORVETH M2-K.3s: process frame ledger restored");
+        unsafe {
+            asm!(
+                "out dx, al",
+                in("dx") 0xf4u16,
+                in("al") 0x10u8,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        crate::halt_forever();
     }
 
     #[cfg(all(
