@@ -741,3 +741,20 @@ pub extern "efiapi" fn sorveth_user_int80_rust(
     crate::serial::write_line("FATAL: invalid ring-3 syscall probe sequence");
     halt_fault()
 }
+
+/// Reset the fixed probe protocol only after both trusted returns completed.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+pub(crate) fn reset_completed_user_probe() -> bool {
+    if RETURNABLE_RSP.load(Ordering::Acquire) != 0
+        || EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire) != 0
+        || EXPECTED_USER_EXIT_RIP.load(Ordering::Acquire) != 0
+        || USER_EXIT_RETURN.load(Ordering::Acquire) != 0
+        || USER_TRAP_PHASE.load(Ordering::Acquire) != 2
+        || USER_BROKER_CALLS.load(Ordering::Acquire) != 4
+    {
+        return false;
+    }
+    USER_TRAP_PHASE.store(0, Ordering::Release);
+    USER_BROKER_CALLS.store(0, Ordering::Release);
+    true
+}
