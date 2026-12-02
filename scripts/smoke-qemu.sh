@@ -340,9 +340,20 @@ for marker in \
   'SORVETH M2-K.3s: process frame ledger restored' \
   'SORVETH M2-K.3t: protection fault returned to supervisor' \
   'SORVETH M2-K.3t: CPL3 voluntary exit accepted' \
-  'SORVETH M2-K.3t: voluntary exit restored kernel CR3'; do
+  'SORVETH M2-K.3t: voluntary exit restored kernel CR3' \
+  'SORVETH M2-K.3u: stale task and root denied' \
+  'SORVETH M2-K.3u: two complete process lifetimes verified'; do
   if ! grep -Fq "$marker" "$TMP/user-serial.log"; then
     echo "QEMU ring-3 test failed: missing marker: $marker" >&2
+    exit 1
+  fi
+done
+for marker in \
+  'SORVETH M2-K.3r: dynamic process entered CPL3' \
+  'SORVETH M2-K.3t: CPL3 voluntary exit accepted' \
+  'SORVETH M2-K.3s: process frame ledger restored'; do
+  if [[ "$(grep -Fc "$marker" "$TMP/user-serial.log")" -ne 2 ]]; then
+    echo "QEMU repeated process test failed: expected exactly two: $marker" >&2
     exit 1
   fi
 done
