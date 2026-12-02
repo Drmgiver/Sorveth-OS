@@ -706,3 +706,16 @@ K.3s cleanup path restores kernel CR3, revokes task authority, retires
 the root and returns all owned frames. Both fault and voluntary exit
 markers are required by the baseline QEMU regression. This is not yet
 a general exit ABI, independent multi-process execution, or a scheduler.
+
+## M2-K.3u — Repeatable dynamic process lifetimes
+
+Two sequential fixed probe lifetimes share the same address scheduler and
+broker instances. After the first lifetime exits and reclaims its frames,
+the kernel resets only the completed trap protocol, not the identity or
+capability registries. The replacement task and root must have distinct
+generation-bound identities; the previous task/root cannot resolve. The
+second user probe attempts to read with the retired task's capability and
+must receive a denial. Both runs retain the capability checks, supervisor
+fault and voluntary exit, and must restore the physical-frame ledger.
+QEMU requires exactly two execution, exit and reclamation markers.
+This remains a fixed, sequential, single-CPU acceptance proof.
