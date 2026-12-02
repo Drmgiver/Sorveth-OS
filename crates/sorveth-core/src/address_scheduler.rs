@@ -93,14 +93,14 @@ impl Drop for KernelRootGuard {
 
 /// Kernel-only association of generation-safe tasks with process-owned roots.
 /// The scheduler decides the next task; callers may not provide a CR3 value.
-struct AddressScheduler<const N: usize> {
+pub(crate) struct AddressScheduler<const N: usize> {
     tasks: Scheduler<N>,
     bindings: [Option<(TaskId, ProcessIdentity)>; N],
     owns_root_references: bool,
 }
 
 impl<const N: usize> AddressScheduler<N> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             tasks: Scheduler::new(),
             bindings: [None; N],
@@ -227,6 +227,8 @@ impl<const N: usize> AddressScheduler<N> {
 /// the user code cannot choose a CR3 or process identity.
 #[cfg(all(feature = "qemu-user", target_arch = "x86_64"))]
 pub(crate) unsafe fn run_dynamic_user_process(
+    scheduler: &mut AddressScheduler<1>,
+    previous: Option<(TaskId, ProcessIdentity)>,
     process: Process,
     code: process_roots::Mapping,
     stack: process_roots::Mapping,
@@ -234,7 +236,7 @@ pub(crate) unsafe fn run_dynamic_user_process(
     offsets: (usize, usize),
     cs: u16,
     ss: u16,
-) -> Result<(), Error> {
+) -> Result<(TaskId, ProcessIdentity), Error> {
     let kernel = match crate::root::kernel_root_physical() {
         Some(root) => root,
         None => {
@@ -242,7 +244,6 @@ pub(crate) unsafe fn run_dynamic_user_process(
             crate::halt_forever();
         }
     };
-    let mut scheduler = AddressScheduler::<1>::new();
     let task = match scheduler.spawn(ObjectId(0x1_3f0), process) {
         Ok(task) => task,
         Err(_) => {
@@ -262,6 +263,18 @@ pub(crate) unsafe fn run_dynamic_user_process(
     if selected.task != task || selected.identity.process() != process {
         crate::serial::write_line("FATAL: dynamic user task binding mismatch");
         crate::halt_forever();
+    }
+    if let Some((old_task, old_identity)) = previous {
+        if task == old_task
+            || task.slot() != old_task.slot()
+            || selected.identity == old_identity
+            || selected.identity.process() != old_identity.process()
+            || scheduler.lookup(old_task).is_ok()
+            || process_roots::process_root_for_identity(old_identity).is_some()
+        {
+            return Err(Error::HardwareMismatch);
+        }
+        crate::serial::write_line("SORVETH M2-K.3u: stale task and root denied");
     }
     let root_guard =
         match unsafe { KernelRootGuard::enter(kernel, selected.root, selected.identity) } {
@@ -349,7 +362,7 @@ pub(crate) unsafe fn run_dynamic_user_process(
         return Err(Error::HardwareMismatch);
     }
     crate::serial::write_line("SORVETH M2-K.3s: task and dynamic root retired");
-    Ok(())
+    Ok((task, selected.identity))
 }
 
 /// Run a QEMU-only bootstrap test of the kernel scheduler and CR3 switching.
