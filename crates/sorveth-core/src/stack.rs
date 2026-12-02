@@ -587,112 +587,21 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
         ))
     ))]
     {
+        let mut scheduler = crate::address_scheduler::AddressScheduler::<1>::new();
         let (allowed, foreign) = match crate::user::initialize_broker() {
             Some(handles) => handles,
-            None => {
-                crate::serial::write_line("FATAL: task broker initialization failed");
-                crate::halt_forever();
-            }
-        };
-        // Snapshot the allocator before the process owns any frames.
-        let pages_before = match crate::FRAME_POOL.status() {
-            Ok(status) => status.available_pages,
-            Err(_) => crate::halt_forever(),
-        };
-        let claims_before = match crate::FRAME_POOL.claim_count() {
-            Ok(count) => count,
-            Err(_) => crate::halt_forever(),
-        };
-        let process = match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) }
-        {
-            Ok(process) => process,
-            Err(error) => {
-                if error == crate::process_roots::Error::NoProcessSlots {
-                    crate::serial::write_line("FATAL: dynamic user process root table is full");
-                } else if error == crate::process_roots::Error::FrameUnavailable {
-                    crate::serial::write_line("FATAL: dynamic user process root frame unavailable");
-                } else if error == crate::process_roots::Error::VerificationFailed {
-                    crate::serial::write_line(
-                        "FATAL: dynamic user process root generation check failed",
-                    );
-                } else {
-                    crate::serial::write_line("FATAL: dynamic user process root creation failed");
-                }
-                crate::halt_forever();
-            }
-        };
-        let protected = match crate::root::protected_kernel_address() {
-            Some(address) => address,
             None => crate::halt_forever(),
         };
-        let probe = match crate::root::build_probe(allowed, foreign, protected) {
-            Ok(probe) => probe,
-            Err(_) => {
-                crate::serial::write_line("FATAL: ring-3 user probe image unavailable");
-                crate::halt_forever();
-            }
-        };
-        let offsets = match probe.exit_probe_offsets {
-            Some(offsets) => offsets,
+        let retired = run_dynamic_probe(&mut scheduler, None, allowed, foreign, 0);
+        if !crate::interrupts::reset_completed_user_probe() {
+            crate::halt_forever();
+        }
+        let (allowed, foreign, stale) = match crate::user::restart_broker() {
+            Some(handles) => handles,
             None => crate::halt_forever(),
         };
-        let code = &probe.bytes[..probe.len];
-        let code_mapping = match unsafe {
-            crate::process_roots::map_dynamic_process_code_page(process, code, &crate::FRAME_POOL)
-        } {
-            Ok(mapping) => mapping,
-            Err(_) => {
-                crate::serial::write_line("FATAL: dynamic RX user code mapping failed");
-                crate::halt_forever();
-            }
-        };
-        let stack_mapping = match unsafe {
-            crate::process_roots::map_dynamic_process_stack_page(process, &crate::FRAME_POOL)
-        } {
-            Ok(mapping) => mapping,
-            Err(_) => {
-                crate::serial::write_line("FATAL: dynamic RW/NX user stack mapping failed");
-                crate::halt_forever();
-            }
-        };
-        let (cs, ss) = match crate::tss::user_selectors() {
-            Some(selectors) => selectors,
-            None => {
-                crate::serial::write_line("FATAL: ring-3 selectors not loaded");
-                crate::halt_forever();
-            }
-        };
-        if !crate::interrupts::install_user_gateway() {
-            crate::serial::write_line("FATAL: ring-3 trap gateway unavailable");
-            crate::halt_forever();
-        }
-        crate::serial::write_line("SORVETH M2-K.3r: dynamic RX code and RW/NX stack mapped");
-        if unsafe {
-            crate::address_scheduler::run_dynamic_user_process(
-                process,
-                code_mapping,
-                stack_mapping,
-                probe.len,
-                offsets,
-                cs,
-                ss,
-            )
-        }
-        .is_err()
-        {
-            crate::serial::write_line("FATAL: dynamic process exit failed");
-            crate::halt_forever();
-        }
-        if crate::FRAME_POOL
-            .status()
-            .map(|status| status.available_pages)
-            != Ok(pages_before)
-            || crate::FRAME_POOL.claim_count() != Ok(claims_before)
-        {
-            crate::serial::write_line("FATAL: dynamic process leaked physical frames");
-            crate::halt_forever();
-        }
-        crate::serial::write_line("SORVETH M2-K.3s: process frame ledger restored");
+        run_dynamic_probe(&mut scheduler, Some(retired), allowed, foreign, stale);
+        crate::serial::write_line("SORVETH M2-K.3u: two complete process lifetimes verified");
         unsafe {
             asm!(
                 "out dx, al",
@@ -898,4 +807,124 @@ mod tests {
             assert_eq!(core::mem::align_of::<super::KernelStack>(), 4096);
         }
     }
+}
+
+/// Execute one fixed probe and check exact physical-frame balance.
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "qemu-user",
+    not(any(
+        feature = "qemu-isolate-a",
+        feature = "qemu-isolate-b",
+        feature = "qemu-transfer-a",
+        feature = "qemu-transfer-b"
+    ))
+))]
+fn run_dynamic_probe(
+    scheduler: &mut crate::address_scheduler::AddressScheduler<1>,
+    previous: Option<(sorveth_task::TaskId, crate::process_roots::ProcessIdentity)>,
+    allowed: u64,
+    foreign: u64,
+    denied_handle: u64,
+) -> (sorveth_task::TaskId, crate::process_roots::ProcessIdentity) {
+    // Snapshot the allocator before the process owns any frames.
+    let pages_before = match crate::FRAME_POOL.status() {
+        Ok(status) => status.available_pages,
+        Err(_) => crate::halt_forever(),
+    };
+    let claims_before = match crate::FRAME_POOL.claim_count() {
+        Ok(count) => count,
+        Err(_) => crate::halt_forever(),
+    };
+    let process = match unsafe { crate::process_roots::create_process_root(&crate::FRAME_POOL) } {
+        Ok(process) => process,
+        Err(error) => {
+            if error == crate::process_roots::Error::NoProcessSlots {
+                crate::serial::write_line("FATAL: dynamic user process root table is full");
+            } else if error == crate::process_roots::Error::FrameUnavailable {
+                crate::serial::write_line("FATAL: dynamic user process root frame unavailable");
+            } else if error == crate::process_roots::Error::VerificationFailed {
+                crate::serial::write_line("FATAL: dynamic user process root generation check failed");
+            } else {
+                crate::serial::write_line("FATAL: dynamic user process root creation failed");
+            }
+            crate::halt_forever();
+        }
+    };
+    let protected = match crate::root::protected_kernel_address() {
+        Some(address) => address,
+        None => crate::halt_forever(),
+    };
+    let probe = match crate::root::build_probe(allowed, foreign, protected, denied_handle) {
+        Ok(probe) => probe,
+        Err(_) => {
+            crate::serial::write_line("FATAL: ring-3 user probe image unavailable");
+            crate::halt_forever();
+        }
+    };
+    let offsets = match probe.exit_probe_offsets {
+        Some(offsets) => offsets,
+        None => crate::halt_forever(),
+    };
+    let code = &probe.bytes[..probe.len];
+    let code_mapping = match unsafe {
+        crate::process_roots::map_dynamic_process_code_page(process, code, &crate::FRAME_POOL)
+    } {
+        Ok(mapping) => mapping,
+        Err(_) => {
+            crate::serial::write_line("FATAL: dynamic RX user code mapping failed");
+            crate::halt_forever();
+        }
+    };
+    let stack_mapping = match unsafe {
+        crate::process_roots::map_dynamic_process_stack_page(process, &crate::FRAME_POOL)
+    } {
+        Ok(mapping) => mapping,
+        Err(_) => {
+            crate::serial::write_line("FATAL: dynamic RW/NX user stack mapping failed");
+            crate::halt_forever();
+        }
+    };
+    let (cs, ss) = match crate::tss::user_selectors() {
+        Some(selectors) => selectors,
+        None => {
+            crate::serial::write_line("FATAL: ring-3 selectors not loaded");
+            crate::halt_forever();
+        }
+    };
+    if !crate::interrupts::install_user_gateway() {
+        crate::serial::write_line("FATAL: ring-3 trap gateway unavailable");
+        crate::halt_forever();
+    }
+    crate::serial::write_line("SORVETH M2-K.3r: dynamic RX code and RW/NX stack mapped");
+    let retired = match unsafe {
+        crate::address_scheduler::run_dynamic_user_process(
+            scheduler,
+            previous,
+            process,
+            code_mapping,
+            stack_mapping,
+            probe.len,
+            offsets,
+            cs,
+            ss,
+        )
+    } {
+        Ok(retired) => retired,
+        Err(_) => {
+            crate::serial::write_line("FATAL: dynamic process exit failed");
+            crate::halt_forever();
+        }
+    };
+    if crate::FRAME_POOL
+        .status()
+        .map(|status| status.available_pages)
+        != Ok(pages_before)
+        || crate::FRAME_POOL.claim_count() != Ok(claims_before)
+    {
+        crate::serial::write_line("FATAL: dynamic process leaked physical frames");
+        crate::halt_forever();
+    }
+    crate::serial::write_line("SORVETH M2-K.3s: process frame ledger restored");
+    retired
 }
