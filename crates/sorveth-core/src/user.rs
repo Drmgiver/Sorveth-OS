@@ -48,6 +48,8 @@ pub const RESOURCE_PROBE_VALUE: u64 = 0x5356_5256;
 struct TestState {
     broker: Broker<2, 8>,
     current_task: TaskId,
+    allowed: u64,
+    foreign: u64,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -60,7 +62,9 @@ static BROKER_READY: AtomicBool = AtomicBool::new(false);
 pub fn initialize_broker() -> Option<(u64, u64)> {
     #[cfg(target_arch = "x86_64")]
     {
-        if BROKER_READY.load(Ordering::Acquire) {
+        if BROKER_READY.load(Ordering::Acquire)
+            || unsafe { (*core::ptr::addr_of!(TEST_STATE)).is_some() }
+        {
             return None;
         }
         let mut broker = Broker::<2, 8>::new(RESOURCE_PROBE_VALUE);
@@ -75,6 +79,8 @@ pub fn initialize_broker() -> Option<(u64, u64)> {
                 Some(TestState {
                     broker,
                     current_task: current,
+                    allowed: allowed.raw(),
+                    foreign: foreign_token.raw(),
                 }),
             );
         }
@@ -129,4 +135,34 @@ pub(crate) fn retire_broker_task() -> bool {
         BROKER_READY.store(false, Ordering::Release);
     }
     retired
+}
+
+/// Reuse the existing broker, preserving task and capability generations.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
+pub(crate) fn restart_broker() -> Option<(u64, u64, u64)> {
+    use sorveth_broker::SYS_RESOURCE_READ;
+    if BROKER_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    // Single CPU, interrupts masked, no active user continuation.
+    unsafe {
+        let state = (*core::ptr::addr_of_mut!(TEST_STATE)).as_mut()?;
+        let old_task = state.current_task;
+        let old_handle = state.allowed;
+        let task = state.broker.spawn(ObjectId(503)).ok()?;
+        let allowed = state.broker.grant_resource(task, Rights::READ).ok()?.raw();
+        if task == old_task
+            || task.slot() != old_task.slot()
+            || allowed == old_handle
+            || state.broker.dispatch(old_task, SYS_RESOURCE_READ, allowed, 0) != REPLY_DENIED
+            || state.broker.dispatch(task, SYS_RESOURCE_READ, old_handle, 0) != REPLY_DENIED
+            || state.broker.dispatch(task, SYS_RESOURCE_READ, allowed, 0) != RESOURCE_PROBE_VALUE
+        {
+            return None;
+        }
+        state.current_task = task;
+        state.allowed = allowed;
+        BROKER_READY.store(true, Ordering::Release);
+        Some((allowed, state.foreign, old_handle))
+    }
 }
