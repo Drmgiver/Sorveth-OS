@@ -1055,6 +1055,7 @@ pub(crate) fn build_probe(
     allowed: u64,
     foreign: u64,
     protected: u64,
+    denied_handle: u64,
 ) -> Result<ProbeProgram, Error> {
     use sorveth_broker::{REPLY_DENIED, SYS_RESOURCE_READ, SYS_RESOURCE_WRITE};
     let mut program = ProbeProgram::new();
@@ -1068,7 +1069,7 @@ pub(crate) fn build_probe(
         crate::user::RESOURCE_PROBE_VALUE as u32,
     )?;
     program.trap(SYS_RESOURCE_WRITE as u32, REPLY_DENIED as u32)?;
-    program.set_rdx(0)?;
+    program.set_rdx(denied_handle)?;
     program.trap(SYS_RESOURCE_READ as u32, REPLY_DENIED as u32)?;
     program.set_rdx(foreign)?;
     program.trap(SYS_RESOURCE_READ as u32, REPLY_DENIED as u32)?;
@@ -1285,7 +1286,7 @@ pub fn prepare_user_probe(
             feature = "qemu-transfer-a",
             feature = "qemu-transfer-b"
         )))]
-        let code_bytes = build_probe(read_handle, foreign_handle, protected)?;
+        let code_bytes = build_probe(read_handle, foreign_handle, protected, 0)?;
         let root = ACTIVE_ROOT.load(Ordering::Acquire);
         if root == 0 {
             return Err(Error::RootNotInstalled);
