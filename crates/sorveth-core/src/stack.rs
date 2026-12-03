@@ -844,7 +844,9 @@ fn run_dynamic_probe(
             } else if error == crate::process_roots::Error::FrameUnavailable {
                 crate::serial::write_line("FATAL: dynamic user process root frame unavailable");
             } else if error == crate::process_roots::Error::VerificationFailed {
-                crate::serial::write_line("FATAL: dynamic user process root generation check failed");
+                crate::serial::write_line(
+                    "FATAL: dynamic user process root generation check failed",
+                );
             } else {
                 crate::serial::write_line("FATAL: dynamic user process root creation failed");
             }

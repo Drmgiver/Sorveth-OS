@@ -154,8 +154,14 @@ pub(crate) fn restart_broker() -> Option<(u64, u64, u64)> {
         if task == old_task
             || task.slot() != old_task.slot()
             || allowed == old_handle
-            || state.broker.dispatch(old_task, SYS_RESOURCE_READ, allowed, 0) != REPLY_DENIED
-            || state.broker.dispatch(task, SYS_RESOURCE_READ, old_handle, 0) != REPLY_DENIED
+            || state
+                .broker
+                .dispatch(old_task, SYS_RESOURCE_READ, allowed, 0)
+                != REPLY_DENIED
+            || state
+                .broker
+                .dispatch(task, SYS_RESOURCE_READ, old_handle, 0)
+                != REPLY_DENIED
             || state.broker.dispatch(task, SYS_RESOURCE_READ, allowed, 0) != RESOURCE_PROBE_VALUE
         {
             return None;
