@@ -14,6 +14,14 @@ jobs:
           components: rustfmt
       - name: Host unit tests
         run: cargo test -p sorveth-abi -p sorveth-cap -p sorveth-memory -p sorveth-frames -p sorveth-paging -p sorveth-ipc -p sorveth-task -p sorveth-exchange -p sorveth-broker -p sorveth-core
+      - name: Build and preflight independent native ELF fixture
+        run: bash scripts/check-native-app-fixture.sh
+      - name: Package independently linked app fixture
+        uses: actions/upload-artifact@v4
+        with:
+          name: sorveth-native-elf-fixture
+          path: target/native-app/fixture.elf
+          if-no-files-found: error
       - name: UEFI cross-build
         run: cargo build -p sorveth-boot --release --target x86_64-unknown-uefi
       - name: Native ABI layout test
