@@ -264,7 +264,7 @@ echo 'PASS: private unmapped page generated an x86 #PF and Sorveth logged and ha
 # M2-F QEMU-only ring-3 test: a tiny unprivileged code page invokes INT80.
 # The first call returns a known value to ring 3; the second proves IRETQ
 # returned to user instructions and the interrupt gate crossed back to ring 0.
-build_qemu_image qemu-user
+build_qemu_image qemu-native-fixture
 cp target/x86_64-unknown-uefi/release/sorveth-boot.efi "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$VARS" "$TMP/OVMF_VARS.fd"
 set +e
@@ -327,6 +327,7 @@ for marker in \
   'SORVETH M2-K.1c: self-mapped kernel paging table verified' \
   'SORVETH M2-K.1b: user copy via owned frame window verified' \
   'SORVETH M2-K.3r: dynamic RX code and RW/NX stack mapped' \
+  'SORVETH M2-K.3w: linked ELF RX/RW mappings and frame reclamation verified' \
   'SORVETH M2-K.3r: scheduler authorized dynamic process root' \
   'Sorveth ring-3 syscall: entered kernel from user mode' \
   'SORVETH M2-K.3r: dynamic process entered CPL3' \

@@ -7,6 +7,6 @@ mkdir -p -- "$(dirname -- "$out")"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 as --64 -o "$work/fixture.o" tests/native-app/fixture.S
-ld -m elf_x86_64 --build-id=none -z max-page-size=4096 \
+ld -shared -m elf_x86_64 --build-id=none -z max-page-size=4096 \
   -T tests/native-app/fixture.ld -o "$work/fixture.elf" "$work/fixture.o"
 install -m 0644 "$work/fixture.elf" "$out"

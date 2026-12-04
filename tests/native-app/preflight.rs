@@ -7,9 +7,9 @@ mod process_image;
 fn independently_linked_native_application_preflights() {
     let path = std::env::var_os("SORVETH_APP_FIXTURE").expect("build the fixture first");
     let image = std::fs::read(path).unwrap();
-    let layout = process_image::parse(&image).unwrap();
-    assert_eq!(layout.image_type, 2);
-    assert_eq!(layout.load_bias, 0);
+    let layout = process_image::parse_with_load_bias(&image, 0x40_0000).unwrap();
+    assert_eq!(layout.image_type, 3);
+    assert_eq!(layout.load_bias, 0x40_0000);
     assert_eq!(layout.entry, 0x40_0000);
     assert_eq!(layout.segment_count, 2);
     assert_eq!(layout.image_pages, 2);

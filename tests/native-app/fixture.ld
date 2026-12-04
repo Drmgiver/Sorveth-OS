@@ -8,10 +8,10 @@ PHDRS
 }
 SECTIONS
 {
-  . = 0x400000;
+  . = 0x0;
   .text : { *(.text) } :text
   . = ALIGN(0x1000);
   .data : { *(.data) } :data
   .bss (NOLOAD) : { *(.bss) } :data
-  /DISCARD/ : { *(.note*) *(.comment) }
+  /DISCARD/ : { *(.note*) *(.comment) *(.dynamic) *(.dynsym) *(.dynstr) *(.hash) *(.gnu.hash) }
 }

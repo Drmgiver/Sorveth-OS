@@ -3748,3 +3748,83 @@ mod tests {
         assert_eq!(vacant_slots(|i| pml4[i]), Some((255, 253)));
     }
 }
+
+/// Exercise the real frame-backed mappings with a separately linked ELF.
+/// This proof never executes the image: leaf 1 serves as initialized data
+/// rather than as a stack. A separate stack is required before execution.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
+    use crate::process_image::{materialize_segment, parse_with_load_bias};
+
+    fn verify() -> Option<()> {
+        let pool = &crate::FRAME_POOL;
+        let pages = pool.status().ok()?.available_pages;
+        let claims = pool.claim_count().ok()?;
+        let process = unsafe { create_process_root(pool) }.ok()?;
+        let (_, slot) = process_root(process)?;
+        let bias = user_base(slot)?;
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/fixture.elf"));
+        let layout = parse_with_load_bias(bytes, bias).ok()?;
+        let code = layout.segments[0]?;
+        let data = layout.segments[1]?;
+        if layout.image_type != 3
+            || layout.segment_count != 2
+            || layout.image_pages != 2
+            || layout.entry != bias
+            || code.virtual_address != bias
+            || data.virtual_address != bias.checked_add(PAGE)?
+            || code.flags != 5
+            || data.flags != 6
+            || code.page_count != 1
+            || data.page_count != 1
+        {
+            return None;
+        }
+        let mut code_bytes = [0u8; PAGE as usize];
+        let mut data_bytes = [0u8; PAGE as usize];
+        materialize_segment(bytes, code, code_bytes.get_mut(..code.memory_size as usize)?).ok()?;
+        materialize_segment(bytes, data, data_bytes.get_mut(..data.memory_size as usize)?).ok()?;
+        let code_page = unsafe { map_dynamic_process_code_page(process, &code_bytes, pool) }.ok()?;
+        let data_page = unsafe { map_dynamic_process_stack_page(process, pool) }.ok()?;
+        if code_page.virtual_address != code.virtual_address
+            || data_page.virtual_address != data.virtual_address
+            || code_page.physical_address == data_page.physical_address
+        {
+            return None;
+        }
+        let code_matches = unsafe {
+            crate::root::with_physical_window(code_page.physical_address, |window| {
+                (0..PAGE as usize)
+                    .all(|index| ptr::read_volatile(window.add(index)) == code_bytes[index])
+            })
+        }
+        .ok()?;
+        let data_matches = unsafe {
+            crate::root::with_physical_window(data_page.physical_address, |window| {
+                ptr::copy_nonoverlapping(data_bytes.as_ptr(), window, PAGE as usize);
+                (0..PAGE as usize)
+                    .all(|index| ptr::read_volatile(window.add(index)) == data_bytes[index])
+            })
+        }
+        .ok()?;
+        let identity = process_identity(process)?;
+        if !code_matches
+            || !data_matches
+            || unsafe { checked_process_root_identity(identity) }.is_none()
+        {
+            return None;
+        }
+        unsafe { unmap_dynamic_process_stack_page(process, data_page, pool) }.ok()?;
+        unsafe { unmap_dynamic_process_page(process, code_page, pool) }.ok()?;
+        unsafe { retire_process_root(process, pool) }.ok()?;
+        if pool.status().ok()?.available_pages != pages
+            || pool.claim_count().ok()? != claims
+            || process_root_for_identity(identity).is_some()
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    verify().is_some()
+}

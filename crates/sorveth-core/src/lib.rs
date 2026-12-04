@@ -13,6 +13,8 @@ mod interrupts;
 #[cfg(any(feature = "qemu-isolate-a", feature = "qemu-isolate-b"))]
 mod isolation;
 mod monitor;
+#[cfg(feature = "qemu-native-fixture")]
+mod process_image;
 mod process_roots;
 mod root;
 mod screen;
