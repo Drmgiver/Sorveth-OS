@@ -3782,9 +3782,20 @@ pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
         }
         let mut code_bytes = [0u8; PAGE as usize];
         let mut data_bytes = [0u8; PAGE as usize];
-        materialize_segment(bytes, code, code_bytes.get_mut(..code.memory_size as usize)?).ok()?;
-        materialize_segment(bytes, data, data_bytes.get_mut(..data.memory_size as usize)?).ok()?;
-        let code_page = unsafe { map_dynamic_process_code_page(process, &code_bytes, pool) }.ok()?;
+        materialize_segment(
+            bytes,
+            code,
+            code_bytes.get_mut(..code.memory_size as usize)?,
+        )
+        .ok()?;
+        materialize_segment(
+            bytes,
+            data,
+            data_bytes.get_mut(..data.memory_size as usize)?,
+        )
+        .ok()?;
+        let code_page =
+            unsafe { map_dynamic_process_code_page(process, &code_bytes, pool) }.ok()?;
         let data_page = unsafe { map_dynamic_process_stack_page(process, pool) }.ok()?;
         if code_page.virtual_address != code.virtual_address
             || data_page.virtual_address != data.virtual_address

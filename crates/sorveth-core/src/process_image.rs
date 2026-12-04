@@ -121,8 +121,7 @@ pub fn parse_with_load_bias(bytes: &[u8], load_bias: u64) -> Result<Layout, Erro
     if image_type != 2 && image_type != 3 {
         return Err(Error::UnsupportedType);
     }
-    if (image_type == 2 && load_bias != 0)
-        || (image_type == 3 && load_bias & (PAGE_SIZE - 1) != 0)
+    if (image_type == 2 && load_bias != 0) || (image_type == 3 && load_bias & (PAGE_SIZE - 1) != 0)
     {
         return Err(Error::InvalidLoadBias);
     }
@@ -140,7 +139,9 @@ pub fn parse_with_load_bias(bytes: &[u8], load_bias: u64) -> Result<Layout, Erro
     }
 
     let raw_entry = read_u64(bytes, 24).ok_or(Error::TruncatedHeader)?;
-    let entry = raw_entry.checked_add(load_bias).ok_or(Error::AddressOverflow)?;
+    let entry = raw_entry
+        .checked_add(load_bias)
+        .ok_or(Error::AddressOverflow)?;
     let program_offset = read_u64(bytes, 32).ok_or(Error::TruncatedHeader)?;
     let program_count = read_u16(bytes, 56).ok_or(Error::TruncatedHeader)? as usize;
     if program_count == 0 || program_count > MAX_PROGRAM_HEADERS {
@@ -177,8 +178,7 @@ pub fn parse_with_load_bias(bytes: &[u8], load_bias: u64) -> Result<Layout, Erro
 
         let flags = read_u32(bytes, at + 4).ok_or(Error::TruncatedProgramHeaders)?;
         let file_offset = read_u64(bytes, at + 8).ok_or(Error::TruncatedProgramHeaders)?;
-        let raw_virtual_address =
-            read_u64(bytes, at + 16).ok_or(Error::TruncatedProgramHeaders)?;
+        let raw_virtual_address = read_u64(bytes, at + 16).ok_or(Error::TruncatedProgramHeaders)?;
         let virtual_address = raw_virtual_address
             .checked_add(load_bias)
             .ok_or(Error::AddressOverflow)?;
@@ -375,10 +375,7 @@ mod tests {
     fn rejects_unaligned_pie_bias_and_bias_on_fixed_image() {
         let mut pie = test_image();
         put_u16(&mut pie, 16, 3);
-        assert_eq!(
-            parse_with_load_bias(&pie, 1),
-            Err(Error::InvalidLoadBias)
-        );
+        assert_eq!(parse_with_load_bias(&pie, 1), Err(Error::InvalidLoadBias));
         assert_eq!(
             parse_with_load_bias(&test_image(), PAGE_SIZE),
             Err(Error::InvalidLoadBias)
