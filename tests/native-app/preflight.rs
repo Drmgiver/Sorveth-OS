@@ -21,11 +21,11 @@ fn independently_linked_native_application_preflights() {
     let mut instructions = vec![0; text.memory_size as usize];
     process_image::materialize_segment(&image, text, &mut instructions).unwrap();
     assert_eq!(&instructions[..2], &[0x8b, 0x05]); // RIP-relative load
-    assert!(instructions.windows(2).any(|pair| pair == [0xf3, 0x90]));
+    assert!(instructions.ends_with(&[0xcd, 0x80, 0x0f, 0x0b]));
 
     let data = layout.segments[1].unwrap();
     assert_eq!(data.flags, 6);
-    assert_eq!(data.virtual_address, 0x40_1000);
+    assert_eq!(data.virtual_address, 0x40_2000);
     assert_eq!(data.page_count, 1);
     assert_eq!(data.file_size, 4);
     assert_eq!(data.memory_size, 36);

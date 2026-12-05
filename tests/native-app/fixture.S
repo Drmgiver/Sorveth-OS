@@ -1,15 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* This loader fixture is not a runnable Linux program or a kernel probe. */
+/* Test-only Sorveth completion trap, not a production or Linux ABI. */
 .section .text,"ax",@progbits
 .global _start
 .type _start,@function
 _start:
     movl fixture_input(%rip), %eax
     addl $1, %eax
-    movl %eax, fixture_output(%rip)
-1:
-    pause
-    jmp 1b
+    pushq %rax
+    popq %rdx
+    movl %edx, fixture_output(%rip)
+    xorl %edx, %edx
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    movl $0x1001, %eax
+    int $0x80
+    ud2
 .size _start, .-_start
 
 .section .data,"aw",@progbits

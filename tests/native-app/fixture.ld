@@ -10,7 +10,8 @@ SECTIONS
 {
   . = 0x0;
   .text : { *(.text) } :text
-  . = ALIGN(0x1000);
+  /* Keep leaf 1 free for the independent kernel-owned stack mapping. */
+  . = 0x2000;
   .data : { *(.data) } :data
   .bss (NOLOAD) : { *(.bss) } :data
   /DISCARD/ : { *(.note*) *(.comment) *(.dynamic) *(.dynsym) *(.dynstr) *(.hash) *(.gnu.hash) }

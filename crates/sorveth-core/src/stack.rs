@@ -590,11 +590,11 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
         #[cfg(feature = "qemu-native-fixture")]
         {
             if !unsafe { crate::process_roots::verify_linked_elf_fixture() } {
-                crate::serial::write_line("FATAL: linked ELF fixture mapping failed");
+                crate::serial::write_line("FATAL: linked ELF fixture execution or cleanup failed");
                 crate::halt_forever();
             }
             crate::serial::write_line(
-                "SORVETH M2-K.3w: linked ELF RX/RW mappings and frame reclamation verified",
+                "SORVETH M2-K.3x: linked ELF ran in CPL3; data, stack and reclamation verified",
             );
         }
         let mut scheduler = crate::address_scheduler::AddressScheduler::<1>::new();

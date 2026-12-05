@@ -61,6 +61,7 @@ struct ProcessRecord {
     data_claim: Option<sorveth_frames::OwnedSpan>,
     data_flags: u64,
     stack_claim: Option<sorveth_frames::OwnedSpan>,
+    image_data_claim: Option<sorveth_frames::OwnedSpan>,
     dynamic_claim: Option<sorveth_frames::OwnedSpan>,
     user_table_claims: [Option<sorveth_frames::OwnedSpan>; 3],
 }
@@ -74,6 +75,7 @@ const EMPTY_PROCESS_RECORD: ProcessRecord = ProcessRecord {
     data_claim: None,
     data_flags: 0,
     stack_claim: None,
+    image_data_claim: None,
     dynamic_claim: None,
     user_table_claims: [None; 3],
 };
@@ -362,6 +364,7 @@ pub unsafe fn prepare_and_verify(pool: &sorveth_frames::FramePool<256>) -> Resul
                 data_claim: None,
                 data_flags: 0,
                 stack_claim: None,
+                image_data_claim: None,
                 dynamic_claim: None,
                 user_table_claims: [None; 3],
             };
@@ -374,6 +377,7 @@ pub unsafe fn prepare_and_verify(pool: &sorveth_frames::FramePool<256>) -> Resul
                 data_claim: None,
                 data_flags: 0,
                 stack_claim: None,
+                image_data_claim: None,
                 dynamic_claim: None,
                 user_table_claims: [None; 3],
             };
@@ -645,6 +649,7 @@ pub unsafe fn create_process_root(pool: &sorveth_frames::FramePool<256>) -> Resu
                 data_claim: None,
                 data_flags: 0,
                 stack_claim: None,
+                image_data_claim: None,
                 dynamic_claim: None,
                 user_table_claims: [None; 3],
             };
@@ -821,14 +826,71 @@ unsafe fn map_dynamic_process_page_inner(
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+enum DynamicAuxLeaf {
+    Stack,
+    ImageData,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl DynamicAuxLeaf {
+    fn index(self) -> usize {
+        match self {
+            Self::Stack => 1,
+            Self::ImageData => 2,
+        }
+    }
+
+    fn owner(self) -> sorveth_frames::FrameOwner {
+        use sorveth_frames::FrameOwner;
+        match self {
+            Self::Stack => FrameOwner::PROCESS_DYNAMIC_STACK,
+            Self::ImageData => FrameOwner::PROCESS_IMAGE_DATA,
+        }
+    }
+
+    fn claim(self, record: ProcessRecord) -> Option<sorveth_frames::OwnedSpan> {
+        match self {
+            Self::Stack => record.stack_claim,
+            Self::ImageData => record.image_data_claim,
+        }
+    }
+
+    fn set_claim(self, record: &mut ProcessRecord, claim: Option<sorveth_frames::OwnedSpan>) {
+        match self {
+            Self::Stack => record.stack_claim = claim,
+            Self::ImageData => record.image_data_claim = claim,
+        }
+    }
+}
+
 /// Add a separate RW/NX user stack page to a dynamic process root.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn map_dynamic_process_stack_page(
     process: Process,
     pool: &sorveth_frames::FramePool<256>,
 ) -> Result<Mapping, Error> {
-    use sorveth_frames::FrameOwner;
+    unsafe { map_dynamic_aux_leaf(DynamicAuxLeaf::Stack, process, pool) }
+}
 
+/// Remove and reclaim the dynamic user stack.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn unmap_dynamic_process_stack_page(
+    process: Process,
+    mapping: Mapping,
+    pool: &sorveth_frames::FramePool<256>,
+) -> Result<(), Error> {
+    unsafe { unmap_dynamic_aux_leaf(DynamicAuxLeaf::Stack, process, mapping, pool) }
+}
+
+/// Add an independently owned RW/NX leaf to an inactive dynamic root.
+#[cfg(target_arch = "x86_64")]
+unsafe fn map_dynamic_aux_leaf(
+    leaf: DynamicAuxLeaf,
+    process: Process,
+    pool: &sorveth_frames::FramePool<256>,
+) -> Result<Mapping, Error> {
     let index = process_index(process).ok_or(Error::NoProcessSlots)?;
     if index < 2 || root_reference_count(process) != Some(1) {
         return Err(Error::RootReferenceUnavailable);
@@ -843,17 +905,17 @@ pub unsafe fn map_dynamic_process_stack_page(
     }
     let (_root, slot) = process_root(process).ok_or(Error::KernelUnavailable)?;
     let record = unsafe { PROCESS_RECORDS[index] };
-    if record.data_claim.is_none() || record.stack_claim.is_some() {
+    if record.data_claim.is_none() || leaf.claim(record).is_some() {
         return Err(Error::NotMapped);
     }
     let [Some(_pdpt), Some(_pd), Some(pt)] = record.user_table_claims else {
         return Err(Error::PageTableStorageUnavailable);
     };
-    if read_registered_table_word(pt.span.start, 1) != Some(0) {
+    if read_registered_table_word(pt.span.start, leaf.index()) != Some(0) {
         return Err(Error::AlreadyMapped);
     }
 
-    let owner = FrameOwner::PROCESS_DYNAMIC_STACK;
+    let owner = leaf.owner();
     let claim = pool
         .claim_unmapped_for(1, owner)
         .map_err(|_| Error::FrameUnavailable)?;
@@ -874,11 +936,17 @@ pub unsafe fn map_dynamic_process_stack_page(
         return Err(Error::VerificationFailed);
     }
     unsafe {
-        PROCESS_RECORDS[index].stack_claim = Some(claim);
+        leaf.set_claim(&mut PROCESS_RECORDS[index], Some(claim));
     }
-    if write_registered_table_word(pt.span.start, 1, claim.span.start | USER_DATA_FLAGS).is_none() {
+    if write_registered_table_word(
+        pt.span.start,
+        leaf.index(),
+        claim.span.start | USER_DATA_FLAGS,
+    )
+    .is_none()
+    {
         unsafe {
-            PROCESS_RECORDS[index].stack_claim = None;
+            leaf.set_claim(&mut PROCESS_RECORDS[index], None);
         }
         unsafe {
             rollback_dynamic_claim(pool, claim, owner, 1)?;
@@ -888,7 +956,7 @@ pub unsafe fn map_dynamic_process_stack_page(
     compiler_fence(Ordering::SeqCst);
     Ok(Mapping {
         virtual_address: user_base(slot)
-            .and_then(|base| base.checked_add(PAGE))
+            .and_then(|base| base.checked_add(leaf.index() as u64 * PAGE))
             .ok_or(Error::VerificationFailed)?,
         physical_address: claim.span.start,
         page_count: 1,
@@ -896,9 +964,10 @@ pub unsafe fn map_dynamic_process_stack_page(
     })
 }
 
-/// Remove and reclaim the user stack page while preserving its code/data page.
+/// Remove and reclaim one RW/NX leaf without retiring its siblings.
 #[cfg(target_arch = "x86_64")]
-pub unsafe fn unmap_dynamic_process_stack_page(
+unsafe fn unmap_dynamic_aux_leaf(
+    leaf: DynamicAuxLeaf,
     process: Process,
     mapping: Mapping,
     pool: &sorveth_frames::FramePool<256>,
@@ -920,10 +989,10 @@ pub unsafe fn unmap_dynamic_process_stack_page(
     let [Some(_pdpt), Some(_pd), Some(pt)] = record.user_table_claims else {
         return Err(Error::NotMapped);
     };
-    let claim = record.stack_claim.ok_or(Error::NotMapped)?;
+    let claim = leaf.claim(record).ok_or(Error::NotMapped)?;
     let expected = Mapping {
         virtual_address: user_base(slot)
-            .and_then(|base| base.checked_add(PAGE))
+            .and_then(|base| base.checked_add(leaf.index() as u64 * PAGE))
             .ok_or(Error::VerificationFailed)?,
         physical_address: claim.span.start,
         page_count: 1,
@@ -935,31 +1004,25 @@ pub unsafe fn unmap_dynamic_process_stack_page(
         .ok_or(Error::FrameUnavailable)?;
     if mapping != expected
         || frame.generation() != claim.handle.generation()
-        || frame.owner() != sorveth_frames::FrameOwner::PROCESS_DYNAMIC_STACK
+        || frame.owner() != leaf.owner()
         || frame.span() != claim.span
         || frame.references() != 1
         || frame.mappings() != 1
         || frame.is_quarantined()
-        || !matches!(read_registered_table_word(pt.span.start, 1),
+        || !matches!(read_registered_table_word(pt.span.start, leaf.index()),
             Some(entry) if entry_matches(entry, claim.span.start | USER_DATA_FLAGS, true))
     {
         return Err(Error::VerificationFailed);
     }
-    write_registered_table_word(pt.span.start, 1, 0).ok_or(Error::PageTableStorageUnavailable)?;
+    write_registered_table_word(pt.span.start, leaf.index(), 0)
+        .ok_or(Error::PageTableStorageUnavailable)?;
     compiler_fence(Ordering::SeqCst);
     asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
     asm!("mov cr3, {}", in(reg) kernel, options(nostack, preserves_flags));
     unsafe {
-        PROCESS_RECORDS[index].stack_claim = None;
+        leaf.set_claim(&mut PROCESS_RECORDS[index], None);
     }
-    unsafe {
-        rollback_dynamic_claim(
-            pool,
-            claim,
-            sorveth_frames::FrameOwner::PROCESS_DYNAMIC_STACK,
-            1,
-        )
-    }
+    unsafe { rollback_dynamic_claim(pool, claim, leaf.owner(), 1) }
 }
 
 /// Remove the private page after all tasks have exited and return its frames.
@@ -986,7 +1049,7 @@ pub unsafe fn unmap_dynamic_process_page(
     let [Some(pdpt), Some(pd), Some(pt)] = record.user_table_claims else {
         return Err(Error::NotMapped);
     };
-    if record.stack_claim.is_some() {
+    if record.stack_claim.is_some() || record.image_data_claim.is_some() {
         return Err(Error::ProcessMappingsStillActive);
     }
     let data = record.data_claim.ok_or(Error::NotMapped)?;
@@ -1096,6 +1159,7 @@ pub unsafe fn retire_process_root(
             || record.data_claim.is_some()
             || record.data_flags != 0
             || record.stack_claim.is_some()
+            || record.image_data_claim.is_some()
             || record.dynamic_claim.is_some()
             || record.user_table_claims.iter().any(Option::is_some)
         {
@@ -2714,20 +2778,6 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
     {
         return None;
     }
-    if let Some(stack_claim) = record.stack_claim {
-        let stack = crate::FRAME_POOL
-            .claim_record_at(stack_claim.handle.slot() as usize)
-            .ok()??;
-        if stack.generation() != stack_claim.handle.generation()
-            || stack.owner() != FrameOwner::PROCESS_DYNAMIC_STACK
-            || stack.span() != stack_claim.span
-            || stack.references() != 1
-            || stack.mappings() != 1
-            || stack.is_quarantined()
-        {
-            return None;
-        }
-    }
     let pdpt = pdpt_claim.span.start;
     let pd = pd_claim.span.start;
     let pt = pt_claim.span.start;
@@ -2737,13 +2787,26 @@ unsafe fn checked_dynamic_process_root(process: Process) -> Option<u64> {
         (pd, 0, pt | USER_TABLE_FLAGS, false),
         (pt, 0, data_claim.span.start | record.data_flags, true),
     ];
-    let stack_entry = record
-        .stack_claim
-        .map(|stack| stack.span.start | USER_DATA_FLAGS);
-    match (stack_entry, unsafe { read_registered_table_word(pt, 1)? }) {
-        (Some(expected), actual) if entry_matches(actual, expected, true) => {}
-        (None, 0) => {}
-        _ => return None,
+    for leaf in [DynamicAuxLeaf::Stack, DynamicAuxLeaf::ImageData] {
+        let actual = unsafe { read_registered_table_word(pt, leaf.index()) }?;
+        if let Some(claim) = leaf.claim(record) {
+            let frame = crate::FRAME_POOL
+                .claim_record_at(claim.handle.slot() as usize)
+                .ok()??;
+            if frame.generation() != claim.handle.generation()
+                || frame.owner() != leaf.owner()
+                || frame.span() != claim.span
+                || claim.span.pages != 1
+                || frame.references() != 1
+                || frame.mappings() != 1
+                || frame.is_quarantined()
+                || !entry_matches(actual, claim.span.start | USER_DATA_FLAGS, true)
+            {
+                return None;
+            }
+        } else if actual != 0 {
+            return None;
+        }
     }
 
     for (table, entry, value, leaf) in expected {
@@ -3749,9 +3812,8 @@ mod tests {
     }
 }
 
-/// Exercise the real frame-backed mappings with a separately linked ELF.
-/// This proof never executes the image: leaf 1 serves as initialized data
-/// rather than as a stack. A separate stack is required before execution.
+/// Run the separately linked test ELF with independently audited RX code,
+/// RW/NX image data and RW/NX stack, then reclaim all of its frames.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
 pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
     use crate::process_image::{materialize_segment, parse_with_load_bias};
@@ -3772,7 +3834,7 @@ pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
             || layout.image_pages != 2
             || layout.entry != bias
             || code.virtual_address != bias
-            || data.virtual_address != bias.checked_add(PAGE)?
+            || data.virtual_address != bias.checked_add(2 * PAGE)?
             || code.flags != 5
             || data.flags != 6
             || code.page_count != 1
@@ -3796,10 +3858,15 @@ pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
         .ok()?;
         let code_page =
             unsafe { map_dynamic_process_code_page(process, &code_bytes, pool) }.ok()?;
-        let data_page = unsafe { map_dynamic_process_stack_page(process, pool) }.ok()?;
+        let stack_page = unsafe { map_dynamic_process_stack_page(process, pool) }.ok()?;
+        let data_page =
+            unsafe { map_dynamic_aux_leaf(DynamicAuxLeaf::ImageData, process, pool) }.ok()?;
         if code_page.virtual_address != code.virtual_address
             || data_page.virtual_address != data.virtual_address
+            || stack_page.virtual_address != bias.checked_add(PAGE)?
             || code_page.physical_address == data_page.physical_address
+            || stack_page.physical_address == code_page.physical_address
+            || stack_page.physical_address == data_page.physical_address
         {
             return None;
         }
@@ -3825,7 +3892,42 @@ pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
         {
             return None;
         }
-        unsafe { unmap_dynamic_process_stack_page(process, data_page, pool) }.ok()?;
+        // The linked INT 0x80 is followed only by a two-byte UD2 guard.
+        // INT saves the RIP of that next instruction in its hardware frame.
+        let trap_offset = (code.file_size as usize).checked_sub(2)?;
+        if code_bytes.get(trap_offset.checked_sub(2)?..trap_offset + 2)? != [0xcd, 0x80, 0x0f, 0x0b]
+        {
+            return None;
+        }
+        let exit_rip = layout.entry.checked_add(trap_offset as u64)?;
+        let stack_top = stack_page.virtual_address.checked_add(PAGE - 16)?;
+        unsafe {
+            crate::address_scheduler::run_linked_elf_fixture(
+                process,
+                layout.entry,
+                stack_top,
+                exit_rip,
+            )
+        }
+        .ok()?;
+        let output_matches = unsafe {
+            crate::root::with_physical_window(data_page.physical_address, |window| {
+                ptr::read_volatile(window.add(4).cast::<u32>()) == 0x534f_5257
+            })
+        }
+        .ok()?;
+        let stack_matches = unsafe {
+            crate::root::with_physical_window(stack_page.physical_address, |window| {
+                ptr::read_volatile(window.add(PAGE as usize - 24).cast::<u64>()) == 0x534f_5257
+            })
+        }
+        .ok()?;
+        if !output_matches || !stack_matches {
+            return None;
+        }
+        unsafe { unmap_dynamic_aux_leaf(DynamicAuxLeaf::ImageData, process, data_page, pool) }
+            .ok()?;
+        unsafe { unmap_dynamic_process_stack_page(process, stack_page, pool) }.ok()?;
         unsafe { unmap_dynamic_process_page(process, code_page, pool) }.ok()?;
         unsafe { retire_process_root(process, pool) }.ok()?;
         if pool.status().ok()?.available_pages != pages

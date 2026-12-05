@@ -73,6 +73,10 @@ static RETURNABLE_RSP: AtomicU64 = AtomicU64::new(0);
 static EXPECTED_USER_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "qemu-user")]
 pub(crate) const SYS_PROBE_EXIT: u64 = 0x1000;
+#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+const SYS_LINKED_FIXTURE_DONE: u64 = 0x1001;
+#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+static EXPECTED_FIXTURE_EXIT_RIP: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
 static EXPECTED_USER_EXIT_RIP: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
@@ -505,6 +509,37 @@ pub(crate) unsafe fn run_returnable_user_exit(
         && USER_EXIT_RETURN.load(Ordering::Acquire) == 0
 }
 
+/// Enter only the linked QEMU fixture, independently of the broker probe.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+pub(crate) unsafe fn run_returnable_linked_fixture(
+    entry: u64,
+    stack: u64,
+    cs: u16,
+    ss: u16,
+    exit_rip: u64,
+) -> bool {
+    extern "efiapi" {
+        fn sorveth_returnable_user_entry(entry: u64, stack: u64, cs: u64, ss: u64) -> u64;
+    }
+    if exit_rip == 0
+        || RETURNABLE_RSP.load(Ordering::Acquire) != 0
+        || EXPECTED_USER_FAULT_RIP.load(Ordering::Acquire) != 0
+        || EXPECTED_USER_EXIT_RIP.load(Ordering::Acquire) != 0
+        || USER_EXIT_RETURN.load(Ordering::Acquire) != 0
+        || USER_TRAP_PHASE.load(Ordering::Acquire) != 0
+        || USER_BROKER_CALLS.load(Ordering::Acquire) != 0
+        || EXPECTED_FIXTURE_EXIT_RIP
+            .compare_exchange(0, exit_rip, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    (unsafe { sorveth_returnable_user_entry(entry, stack, cs as u64, ss as u64) == 1 })
+        && RETURNABLE_RSP.load(Ordering::Acquire) == 0
+        && EXPECTED_FIXTURE_EXIT_RIP.load(Ordering::Acquire) == 0
+        && USER_EXIT_RETURN.load(Ordering::Acquire) == 0
+}
+
 #[cfg(feature = "qemu-fault")]
 pub unsafe fn run_controlled_page_fault_probe(address: u64) -> bool {
     unsafe { sorveth_controlled_fault_probe(address) == 1 }
@@ -651,6 +686,24 @@ pub extern "efiapi" fn sorveth_user_int80_rust(
     if caller_cs & 3 != 3 {
         crate::serial::write_line("FATAL: ring-3 trap came from wrong privilege");
         halt_fault();
+    }
+    #[cfg(feature = "qemu-native-fixture")]
+    {
+        let expected = EXPECTED_FIXTURE_EXIT_RIP.load(Ordering::Acquire);
+        if expected != 0 || number == SYS_LINKED_FIXTURE_DONE {
+            if expected == 0
+                || number != SYS_LINKED_FIXTURE_DONE
+                || caller_rip != expected
+                || (handle, value, length) != (0, 0, 0)
+                || RETURNABLE_RSP.load(Ordering::Acquire) == 0
+            {
+                crate::serial::write_line("FATAL: invalid linked fixture completion");
+                halt_fault();
+            }
+            EXPECTED_FIXTURE_EXIT_RIP.store(0, Ordering::Release);
+            USER_EXIT_RETURN.store(1, Ordering::Release);
+            return 0;
+        }
     }
     #[cfg(any(feature = "qemu-transfer-a", feature = "qemu-transfer-b"))]
     {

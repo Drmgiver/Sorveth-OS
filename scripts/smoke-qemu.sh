@@ -327,7 +327,7 @@ for marker in \
   'SORVETH M2-K.1c: self-mapped kernel paging table verified' \
   'SORVETH M2-K.1b: user copy via owned frame window verified' \
   'SORVETH M2-K.3r: dynamic RX code and RW/NX stack mapped' \
-  'SORVETH M2-K.3w: linked ELF RX/RW mappings and frame reclamation verified' \
+  'SORVETH M2-K.3x: linked ELF ran in CPL3; data, stack and reclamation verified' \
   'SORVETH M2-K.3r: scheduler authorized dynamic process root' \
   'Sorveth ring-3 syscall: entered kernel from user mode' \
   'SORVETH M2-K.3r: dynamic process entered CPL3' \

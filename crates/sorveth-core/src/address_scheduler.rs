@@ -365,6 +365,52 @@ pub(crate) unsafe fn run_dynamic_user_process(
     Ok((task, selected.identity))
 }
 
+/// Run the separately linked test image under an audited, scheduler-selected root.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+pub(crate) unsafe fn run_linked_elf_fixture(
+    process: Process,
+    entry: u64,
+    stack_top: u64,
+    exit_rip: u64,
+) -> Result<(), Error> {
+    let kernel = crate::root::kernel_root_physical().ok_or(Error::MissingAddressSpace)?;
+    let (cs, ss) = crate::tss::user_selectors().ok_or(Error::HardwareMismatch)?;
+    if !crate::interrupts::install_user_gateway() {
+        return Err(Error::HardwareMismatch);
+    }
+    let mut scheduler = AddressScheduler::<1>::new();
+    let task = scheduler.spawn(ObjectId(0x1_3f1), process)?;
+    let result = (|| {
+        let selected = scheduler.authorize(task, |identity| unsafe {
+            process_roots::checked_process_root_identity(identity)
+        })?;
+        if selected.task != task || selected.identity.process() != process {
+            return Err(Error::HardwareMismatch);
+        }
+        let guard = unsafe { KernelRootGuard::enter(kernel, selected.root, selected.identity) }?;
+        let returned = unsafe {
+            crate::interrupts::run_returnable_linked_fixture(entry, stack_top, cs, ss, exit_rip)
+        };
+        drop(guard);
+        let active: u64;
+        unsafe {
+            asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
+        }
+        if !returned
+            || active & CR3_ADDRESS_MASK != kernel
+            || process_roots::root_reference_count(process) != Some(2)
+        {
+            return Err(Error::HardwareMismatch);
+        }
+        Ok(())
+    })();
+    scheduler.exit(task)?;
+    if scheduler.lookup(task).is_ok() || process_roots::root_reference_count(process) != Some(1) {
+        return Err(Error::RootReferenceUnavailable);
+    }
+    result
+}
+
 /// Run a QEMU-only bootstrap test of the kernel scheduler and CR3 switching.
 /// Independent USER RW/NX data pages must have been installed by M2-I.2.
 /// This returns with Sorveth's kernel root active on success or error.
