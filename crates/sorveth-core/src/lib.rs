@@ -19,6 +19,8 @@ mod process_roots;
 mod root;
 mod screen;
 mod serial;
+#[cfg(any(test, all(target_arch = "x86_64", feature = "qemu-space")))]
+mod space;
 mod stack;
 mod supervisor_audit;
 mod supervisor_manifest;

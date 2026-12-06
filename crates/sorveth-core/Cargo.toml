@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+qemu-space = []
 qemu-smoke = []
 qemu-fault = []
 qemu-independent-root = []

@@ -3,11 +3,15 @@
 
 use sorveth_abi::{FramebufferInfo, PIXEL_BGR};
 
-struct Canvas<'a> {
+pub(crate) struct Canvas<'a> {
     fb: &'a FramebufferInfo,
 }
 
-impl Canvas<'_> {
+impl<'a> Canvas<'a> {
+    pub(crate) fn new(fb: &'a FramebufferInfo) -> Self {
+        Self { fb }
+    }
+
     fn pixel(&self, x: u32, y: u32, rgb: u32) {
         if x >= self.fb.width || y >= self.fb.height {
             return;
@@ -31,7 +35,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn rect(&self, x: u32, y: u32, w: u32, h: u32, color: u32) {
+    pub(crate) fn rect(&self, x: u32, y: u32, w: u32, h: u32, color: u32) {
         let end_y = y.saturating_add(h).min(self.fb.height);
         let end_x = x.saturating_add(w).min(self.fb.width);
         for py in y.min(self.fb.height)..end_y {
@@ -52,7 +56,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn text(&self, x: u32, y: u32, text: &str, scale: u32, color: u32) {
+    pub(crate) fn text(&self, x: u32, y: u32, text: &str, scale: u32, color: u32) {
         for (n, ch) in text.bytes().enumerate() {
             let advance = (n as u32).saturating_mul(6).saturating_mul(scale);
             self.glyph(x.saturating_add(advance), y, ch, scale, color);
@@ -64,7 +68,7 @@ pub fn paint(fb: &FramebufferInfo) {
     if !fb.is_usable() {
         return;
     }
-    let c = Canvas { fb };
+    let c = Canvas::new(fb);
     c.rect(0, 0, fb.width, fb.height, 0x101827);
     let margin = fb.width / 12;
     let upper = fb.height / 4;
@@ -105,6 +109,15 @@ fn bitmap(c: u8) -> [u8; 7] {
         b'S' => [15, 16, 16, 14, 1, 1, 30],
         b'T' => [31, 4, 4, 4, 4, 4, 4],
         b'X' => [17, 17, 10, 4, 10, 17, 17],
+        b'D' => [30, 17, 17, 17, 17, 17, 30],
+        b'F' => [31, 16, 16, 30, 16, 16, 16],
+        b'G' => [14, 17, 16, 23, 17, 17, 15],
+        b'H' => [17, 17, 17, 31, 17, 17, 17],
+        b'P' => [30, 17, 17, 30, 16, 16, 16],
+        b'U' => [17, 17, 17, 17, 17, 17, 14],
+        b'V' => [17, 17, 17, 17, 17, 10, 4],
+        b'W' => [17, 17, 17, 21, 21, 21, 10],
+        b'B' => [30, 17, 17, 30, 17, 17, 30],
         b'0' => [14, 17, 19, 21, 25, 17, 14],
         b' ' => [0, 0, 0, 0, 0, 0, 0],
         _ => [0, 0, 0, 0, 0, 0, 0],

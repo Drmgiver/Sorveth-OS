@@ -770,7 +770,12 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     }
 
     #[cfg(not(any(feature = "qemu-smoke", feature = "qemu-fault", feature = "qemu-user")))]
-    crate::monitor::run(summary, &crate::FRAME_POOL);
+    {
+        #[cfg(feature = "qemu-space")]
+        crate::space::run(&boot.framebuffer);
+        #[cfg(not(feature = "qemu-space"))]
+        crate::monitor::run(summary, &crate::FRAME_POOL);
+    }
 
     #[cfg(any(feature = "qemu-fault", feature = "qemu-user"))]
     crate::halt_forever()

@@ -52,6 +52,10 @@ jobs:
         env:
           SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
         run: bash scripts/smoke-monitor-qemu.sh
+      - name: Native Space keyboard and framebuffer probe
+        env:
+          SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
+        run: bash scripts/smoke-space-qemu.sh
       - name: Preserve boot diagnostics (including failures)
         if: always()
         uses: actions/upload-artifact@v4
