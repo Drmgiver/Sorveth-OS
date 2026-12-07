@@ -23,19 +23,61 @@ trait Surface {
 struct Scene {
     active: usize,
     focus: [usize; 2],
+    positions: [[Option<(u32, u32)>; 2]; 2],
+    pointer: Option<(u32, u32)>,
+    pressed: bool,
+    drag: Option<(usize, u32, u32)>,
 }
 
 impl Scene {
     fn apply(&mut self, action: Action) {
         match action {
             Action::FocusNext => self.focus[self.active] ^= 1,
-            Action::SwitchSpace => self.active ^= 1,
+            Action::SwitchSpace => {
+                self.active ^= 1;
+                self.drag = None;
+            }
         }
+    }
+
+    fn position(&self, id: usize, w: u32, h: u32) -> (u32, u32) {
+        self.positions[self.active][id].unwrap_or((
+            w / 4 + 20 + id as u32 * (w / 8),
+            h / 8 + 24 + id as u32 * (h / 8),
+        ))
+    }
+
+    fn pointer_event(&mut self, event: PointerEvent, w: u32, h: u32) {
+        let (x, y) = self.pointer.unwrap_or((w / 4, 0));
+        let x = (x as i32 + event.dx).clamp(0, w as i32 - 1) as u32;
+        let y = (y as i32 + event.dy).clamp(0, h as i32 - 1) as u32;
+        self.pointer = Some((x, y));
+        if event.left && !self.pressed {
+            let focus = self.focus[self.active];
+            for id in [focus, focus ^ 1] {
+                let (wx, wy) = self.position(id, w, h);
+                if (wx..wx + w / 2).contains(&x) && (wy..wy + h / 2).contains(&y) {
+                    self.focus[self.active] = id;
+                    if y < wy + 25 {
+                        self.drag = Some((id, x - wx, y - wy));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((id, grab_x, grab_y)) = self.drag {
+            let wx = x.saturating_sub(grab_x).clamp(w / 4, w - w / 2);
+            let wy = y.saturating_sub(grab_y).min(h - h / 2);
+            self.positions[self.active][id] = Some((wx, wy));
+        }
+        if !event.left {
+            self.drag = None;
+        }
+        self.pressed = event.left;
     }
 
     fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
         let rail = width / 4;
-        let top = height / 8;
         surface.rect(0, 0, width, height, DESK);
         surface.rect(0, 0, rail, height, RAIL);
         surface.text(16, 24, "SORVETH", 3, TEXT);
@@ -57,8 +99,7 @@ impl Scene {
 
         let focused = self.focus[self.active];
         for id in [focused ^ 1, focused] {
-            let x = rail + 20 + id as u32 * (width / 8);
-            let y = top + 24 + id as u32 * (height / 8);
+            let (x, y) = self.position(id, width, height);
             surface.rect(x + 5, y + 7, width / 2, height / 2, 0x080d16);
             surface.rect(x, y, width / 2, height / 2, UNFOCUSED);
             surface.rect(x + 1, y + 25, width / 2 - 2, height / 2 - 26, INK);
@@ -79,6 +120,51 @@ impl Scene {
             );
             surface.rect(x + 12, y + 48, width / 6, 3, FOCUSED);
         }
+        if let Some((x, y)) = self.pointer {
+            surface.rect(x, y, 3, 12, TEXT);
+            surface.rect(x, y, 9, 3, TEXT);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PointerEvent {
+    dx: i32,
+    dy: i32,
+    left: bool,
+}
+
+#[derive(Default)]
+struct Mouse {
+    bytes: [u8; 3],
+    len: usize,
+}
+
+impl Mouse {
+    fn feed(&mut self, byte: u8) -> Option<PointerEvent> {
+        if self.len == 0 && byte & 8 == 0 {
+            return None;
+        }
+        self.bytes[self.len] = byte;
+        self.len += 1;
+        if self.len < 3 {
+            return None;
+        }
+        self.len = 0;
+        let [flags, dx, dy] = self.bytes;
+        // An overflow packet can still release the button: suppress only movement.
+        let axis = |value: u8, sign: u8, overflow: u8| {
+            if flags & overflow != 0 {
+                0
+            } else {
+                i32::from(value) - if flags & sign != 0 { 256 } else { 0 }
+            }
+        };
+        Some(PointerEvent {
+            dx: axis(dx, 0x10, 0x40),
+            dy: -axis(dy, 0x20, 0x80),
+            left: flags & 1 != 0,
+        })
     }
 }
 
@@ -129,6 +215,34 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo) -> ! {
         value
     }
 
+    fn write_ready(port: u16, value: u8) -> Option<()> {
+        for _ in 0..100_000 {
+            if read(0x64) & 2 == 0 {
+                unsafe {
+                    asm!("out dx, al", in("dx") port, in("al") value,
+                        options(nomem, nostack, preserves_flags));
+                }
+                return Some(());
+            }
+        }
+        None
+    }
+
+    fn mouse_command(cmd: u8) -> Option<()> {
+        write_ready(0x64, 0xd4)?;
+        write_ready(0x60, cmd)?;
+        for _ in 0..100_000 {
+            let status = read(0x64);
+            if status & 1 != 0 {
+                let reply = read(0x60);
+                if status & 0xe0 == 0x20 {
+                    return (reply == 0xfa).then_some(());
+                }
+            }
+        }
+        None
+    }
+
     if !fb.is_usable()
         || fb.address & 3 != 0
         || fb.width < 480
@@ -148,7 +262,10 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo) -> ! {
         }
     }
     let mut surface = crate::screen::Canvas::new(fb);
-    let mut scene = Scene::default();
+    let mut scene = Scene {
+        pointer: Some((fb.width / 4, 0)),
+        ..Scene::default()
+    };
     // Drop stale firmware key bytes before announcing readiness. This narrow
     // test backend assumes the QEMU q35 controller is already configured.
     for _ in 0..32 {
@@ -182,6 +299,15 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo) -> ! {
         translated: config & 0x40 != 0,
         ..Keyboard::default()
     };
+    if write_ready(0x64, 0xa8)
+        .and_then(|_| mouse_command(0xf6))
+        .and_then(|_| mouse_command(0xf4))
+        .is_none()
+    {
+        crate::serial::write_line("FATAL: Space PS/2 pointer did not initialize");
+        crate::halt_forever();
+    }
+    let mut mouse = Mouse::default();
     scene.draw(fb.width, fb.height, &mut surface);
     crate::serial::write_line("SORVETH SPACE PROBE: ready");
     loop {
@@ -191,7 +317,23 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo) -> ! {
             continue;
         }
         let byte = read(0x60);
-        if status & 0xe0 != 0 {
+        if status & 0xc0 != 0 {
+            mouse.len = 0;
+            continue;
+        }
+        if status & 0x20 != 0 {
+            if let Some(event) = mouse.feed(byte) {
+                let was_pressed = scene.pressed;
+                scene.pointer_event(event, fb.width, fb.height);
+                scene.draw(fb.width, fb.height, &mut surface);
+                crate::serial::write_line(if event.left && !was_pressed {
+                    "SORVETH SPACE PROBE: pointer press"
+                } else if !event.left && was_pressed {
+                    "SORVETH SPACE PROBE: pointer release"
+                } else {
+                    "SORVETH SPACE PROBE: pointer move"
+                });
+            }
             continue;
         }
         if let Some(action) = keyboard.feed(byte) {
@@ -267,5 +409,78 @@ mod tests {
         assert_eq!(keyboard.feed(0xe0), None);
         assert_eq!(keyboard.feed(0x39), None);
         assert_eq!(keyboard.feed(0x29), Some(Action::SwitchSpace));
+    }
+    #[test]
+    fn ps2_packets_decode_signed_axes_and_keep_button_on_overflow() {
+        let mut mouse = Mouse::default();
+        assert_eq!(mouse.feed(0), None);
+        assert_eq!(mouse.feed(0x39), None);
+        assert_eq!(mouse.feed(0xff), None);
+        assert_eq!(
+            mouse.feed(0xfd),
+            Some(PointerEvent {
+                dx: -1,
+                dy: 3,
+                left: true
+            })
+        );
+        assert_eq!(mouse.feed(0xc8), None);
+        assert_eq!(mouse.feed(0xff), None);
+        assert_eq!(
+            mouse.feed(0xff),
+            Some(PointerEvent {
+                dx: 0,
+                dy: 0,
+                left: false
+            })
+        );
+    }
+
+    #[test]
+    fn pointer_raises_visible_window_and_drag_is_local_to_one_space() {
+        let mut scene = Scene::default();
+        scene.apply(Action::FocusNext);
+        scene.pointer_event(
+            PointerEvent {
+                dx: 30,
+                dy: 110,
+                left: false,
+            },
+            800,
+            600,
+        );
+        scene.pointer_event(
+            PointerEvent {
+                dx: 0,
+                dy: 0,
+                left: true,
+            },
+            800,
+            600,
+        );
+        assert_eq!(scene.focus[0], 0);
+        scene.pointer_event(
+            PointerEvent {
+                dx: 53,
+                dy: 37,
+                left: true,
+            },
+            800,
+            600,
+        );
+        scene.pointer_event(
+            PointerEvent {
+                dx: 0,
+                dy: 0,
+                left: false,
+            },
+            800,
+            600,
+        );
+        assert_eq!(scene.position(0, 800, 600), (273, 136));
+        scene.apply(Action::SwitchSpace);
+        assert_eq!(scene.position(0, 800, 600), (220, 99));
+        scene.apply(Action::SwitchSpace);
+        assert_eq!(scene.position(0, 800, 600), (273, 136));
     }
 }

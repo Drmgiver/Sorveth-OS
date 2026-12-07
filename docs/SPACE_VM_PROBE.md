@@ -8,12 +8,18 @@ boots to the existing monitor; this scene is enabled by `qemu-space`.
 After firmware exit, a Sorveth-owned scene paints two distinct activity
 Spaces, each with two overlapping windows. The guest handles Tab to cycle
 focus and raise a window, and Space to switch activities. Each remembers
-its own focus. CI sends keyboard input through QEMU and checks framebuffer
-pixels for selection, z-order and restored focus; it does not treat serial
-messages alone as proof of display behavior.
+its own focus and window positions. On the q35 test controller, the
+relative PS/2 pointer can raise an exposed window by clicking it and
+drag it by its title bar. A drag stays within the active Space's work
+area; switching Spaces ends the drag.
+
+CI drives real QEMU keyboard and mouse events. Guest framebuffer checks
+cover selection, z-order and focus, the title bar moving to a new location,
+and the changed position remaining local to its Space. Serial events only
+synchronize captures; the framebuffer pixels decide the result.
 
 This is an early kernel-hosted experiment on q35, not the finished
-desktop: no pointer, client IPC, native app surface, accessibility or
-persistence. No model, network, or firmware UI service participates.
-Next, add a pointer path and a bounded presentation interface for an
-independently loaded app, then move display and input out of the kernel.
+desktop: no client IPC, native app surface, accessibility or persistence
+across boots. No model, network, or firmware UI service participates.
+Next, add a bounded presentation interface for an independently loaded
+app, then move display and input out of the kernel.

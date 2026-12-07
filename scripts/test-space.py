@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a native guest with QMP keyboard events and verify VGA pixels."""
+"""Exercise a native guest with QMP keyboard and pointer events and verify VGA pixels."""
 import json
 from pathlib import Path
 import socket
@@ -49,6 +49,23 @@ def check_scene(path, active, focus):
     assert pixel(x, y) == (mint if focus else 0x121E2F), "window z-order did not change"
 
 
+def check_drag(path, moved):
+    w, h, data = read_ppm(path)
+
+    def pixel(x, y):
+        base = (y * w + x) * 3
+        return int.from_bytes(data[base:base + 3], "big")
+
+    x, y = w // 4 + 20, h // 8 + 24
+    assert pixel(x + 4, y + 4) == (0x101827 if moved else 0x49DFC2), (
+        "original window title did not match the drag state"
+    )
+    if moved:
+        assert pixel(x + 52 + 4, y + 34 + 4) == 0x49DFC2, (
+            "dragged window title did not move with the pointer"
+        )
+
+
 def main(directory):
     serial = directory / "space-serial.log"
     qmp = directory / "qmp.sock"
@@ -96,7 +113,43 @@ def main(directory):
             capture("space-research", 1, 0)
             key("spc", "SORVETH SPACE PROBE: studio resources")
             capture("space-studio-return", 0, 1)
-            print("Space VM: keyboard, z-order, Space switching and focus restoration passed")
+            def pointer(events, mark):
+                offset = len(serial.read_text(errors="replace"))
+                command("input-send-event", {"events": events})
+                wait_for(f"SORVETH SPACE PROBE: pointer {mark}", offset)
+
+            def move(x, y):
+                pointer([{"type": "rel", "data": {"axis": a, "value": v}}
+                         for a, v in (("x", x), ("y", y)) if v], "move")
+
+            def left(down):
+                pointer([{"type": "btn", "data": {"button": "left", "down": down}}],
+                        "press" if down else "release")
+
+            def capture_drag(name, moved):
+                path = directory / f"space-{name}.ppm"
+                command("screendump", {"filename": str(path)})
+                check_drag(path, moved)
+
+            _, h, _ = read_ppm(directory / "space-studio-return.ppm")
+            # The cursor starts at the rail edge, y=0. Move in small packets
+            # to the exposed Notes title while Resources is still in front.
+            move(30, 0)
+            remaining = h // 8 + 34
+            while remaining:
+                step = min(80, remaining)
+                move(0, step)
+                remaining -= step
+            left(True)
+            capture_drag("pointer-raised", False)
+            move(52, 34)
+            left(False)
+            capture_drag("pointer-dragged", True)
+            key("spc", "SORVETH SPACE PROBE: research reading")
+            capture_drag("pointer-other-space", False)
+            key("spc", "SORVETH SPACE PROBE: studio notes")
+            capture_drag("pointer-restored", True)
+            print("Space VM: keyboard, z-order, Space switching, pointer raise and drag passed")
 
 
 if __name__ == "__main__":

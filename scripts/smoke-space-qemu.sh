@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot the experimental native Space scene and drive its QEMU keyboard.
+# Boot the experimental native Space scene and drive its QEMU keyboard and pointer.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
