@@ -56,6 +56,15 @@ jobs:
         env:
           SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
         run: bash scripts/smoke-space-qemu.sh
+      - name: Package verified Space preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: sorveth-space-preview
+          path: |
+            ${{ runner.temp }}/sorveth-qemu/sorveth-space-bootx64.efi
+            ${{ runner.temp }}/sorveth-qemu/space-studio.png
+            ${{ runner.temp }}/sorveth-qemu/space-pointer-restored.png
+          if-no-files-found: error
       - name: Preserve boot diagnostics (including failures)
         if: always()
         uses: actions/upload-artifact@v4

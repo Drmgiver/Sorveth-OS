@@ -18,8 +18,13 @@ cover selection, z-order and focus, the title bar moving to a new location,
 and the changed position remaining local to its Space. Serial events only
 synchronize captures; the framebuffer pixels decide the result.
 
-This is an early kernel-hosted experiment on q35, not the finished
-desktop: no client IPC, native app surface, accessibility or persistence
-across boots. No model, network, or firmware UI service participates.
-Next, add a bounded presentation interface for an independently loaded
-app, then move display and input out of the kernel.
+Studio's Notes window now displays the Study Board, an independently linked
+native app that draws a small chart from its own data at CPL3. The compositor
+copies a tightly bounded versioned frame from the app's audited data page
+before reclaiming its root. The app cannot map the framebuffer. The VM test
+checks every chart cell in real guest pixels before and after dragging and
+switching Spaces. No model or network participates.
+
+This is a kernel-hosted compositor and a one-frame app, not a public ABI or
+finished desktop. Native client input/events, app launching beyond the boot
+demo, writable resources, and persistence remain next.

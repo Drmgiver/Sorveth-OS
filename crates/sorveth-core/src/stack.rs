@@ -577,8 +577,23 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     crate::serial::write_line(
         "SORVETH M2-K.3a: process mappings recreated from zeroed next-generation frames",
     );
+    #[cfg(feature = "qemu-space")]
+    {
+        let Some(frame) = (unsafe { crate::process_roots::run_space_board() }) else {
+            crate::serial::write_line("FATAL: Space Board did not return a valid client frame");
+            crate::halt_forever();
+        };
+        if unsafe { crate::process_roots::teardown_address_spaces(&crate::FRAME_POOL) }.is_err() {
+            crate::serial::write_line("FATAL: Space bootstrap roots did not retire");
+            crate::halt_forever();
+        }
+        crate::serial::write_line("SORVETH SPACE PROBE: linked Board client frame accepted");
+        crate::space::run(&boot.framebuffer, frame);
+    }
+
     #[cfg(all(
         feature = "qemu-user",
+        not(feature = "qemu-space"),
         not(any(
             feature = "qemu-isolate-a",
             feature = "qemu-isolate-b",
@@ -770,12 +785,7 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     }
 
     #[cfg(not(any(feature = "qemu-smoke", feature = "qemu-fault", feature = "qemu-user")))]
-    {
-        #[cfg(feature = "qemu-space")]
-        crate::space::run(&boot.framebuffer);
-        #[cfg(not(feature = "qemu-space"))]
-        crate::monitor::run(summary, &crate::FRAME_POOL);
-    }
+    crate::monitor::run(summary, &crate::FRAME_POOL);
 
     #[cfg(any(feature = "qemu-fault", feature = "qemu-user"))]
     crate::halt_forever()

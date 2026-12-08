@@ -19,6 +19,33 @@ trait Surface {
     fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, color: u32);
 }
 
+// One-shot QEMU client frame, not a stable app ABI. The loader copies only
+// these bytes from the audited data page; it never shares the framebuffer.
+pub(crate) struct ClientFrame([u8; 132]);
+
+impl ClientFrame {
+    pub(crate) fn parse(bytes: [u8; 132]) -> Option<Self> {
+        let (header, pixels) = bytes.split_at(4);
+        if header != [1, 16, 8, 16] || pixels.iter().any(|&p| p > 3) {
+            return None;
+        }
+        Some(Self(bytes))
+    }
+
+    fn draw(&self, x: u32, y: u32, surface: &mut impl Surface) {
+        let palette = [INK, 0x49dfc2, 0xf8be72, 0x9d9bf4];
+        for (i, &color) in self.0[4..].iter().enumerate() {
+            surface.rect(
+                x + i as u32 % 16 * 4,
+                y + i as u32 / 16 * 4,
+                4,
+                4,
+                palette[color as usize],
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scene {
     active: usize,
@@ -27,6 +54,7 @@ struct Scene {
     pointer: Option<(u32, u32)>,
     pressed: bool,
     drag: Option<(usize, u32, u32)>,
+    board: Option<ClientFrame>,
 }
 
 impl Scene {
@@ -118,7 +146,12 @@ impl Scene {
                 2,
                 if id == focused { INK } else { TEXT },
             );
-            surface.rect(x + 12, y + 48, width / 6, 3, FOCUSED);
+            if let (0, 0, Some(board)) = (self.active, id, &self.board) {
+                surface.text(x + 14, y + 57, "LOCAL STUDIES", 2, TEXT);
+                board.draw(x + 14, y + 85, surface);
+            } else {
+                surface.rect(x + 12, y + 48, width / 6, 3, FOCUSED);
+            }
         }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
@@ -203,7 +236,7 @@ impl Keyboard {
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-space"))]
-pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo) -> ! {
+pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
     use core::arch::asm;
 
     fn read(port: u16) -> u8 {
@@ -264,6 +297,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo) -> ! {
     let mut surface = crate::screen::Canvas::new(fb);
     let mut scene = Scene {
         pointer: Some((fb.width / 4, 0)),
+        board: Some(board),
         ..Scene::default()
     };
     // Drop stale firmware key bytes before announcing readiness. This narrow
@@ -482,5 +516,17 @@ mod tests {
         assert_eq!(scene.position(0, 800, 600), (220, 99));
         scene.apply(Action::SwitchSpace);
         assert_eq!(scene.position(0, 800, 600), (273, 136));
+    }
+    #[test]
+    fn client_frame_rejects_wrong_shape_stride_version_and_palette() {
+        let mut bytes = [0; 132];
+        bytes[..4].copy_from_slice(&[1, 16, 8, 16]);
+        bytes[27] = 3;
+        assert!(ClientFrame::parse(bytes).is_some());
+        for (index, value) in [(0, 2), (1, 0), (2, 255), (3, 32), (27, 4)] {
+            let mut bad = bytes;
+            bad[index] = value;
+            assert!(ClientFrame::parse(bad).is_none());
+        }
     }
 }

@@ -3,8 +3,10 @@
 import json
 from pathlib import Path
 import socket
+import struct
 import sys
 import time
+import zlib
 
 
 def until(predicate, seconds=30):
@@ -29,6 +31,21 @@ def read_ppm(path):
     return w, h, data
 
 
+def save_png(source, target):
+    w, h, data = read_ppm(source)
+    row = w * 3
+    scanlines = b"".join(b"\0" + data[i:i + row] for i in range(0, len(data), row))
+
+    def chunk(kind, payload):
+        return (struct.pack(">I", len(payload)) + kind + payload
+                + struct.pack(">I", zlib.crc32(kind + payload)))
+
+    target.write_bytes(b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(scanlines))
+        + chunk(b"IEND", b""))
+
+
 def check_scene(path, active, focus):
     w, h, data = read_ppm(path)
     assert w >= 480 and h >= 320
@@ -44,7 +61,7 @@ def check_scene(path, active, focus):
         )
     # This point is in the second header when it is in front. The first
     # window's client area completely covers it when that window is raised.
-    x = w // 4 + 20 + w // 8 + 4
+    x = w // 4 + 20 + w // 8 + w // 16 + 4
     y = h // 8 + 24 + h // 8 + 4
     assert pixel(x, y) == (mint if focus else 0x121E2F), "window z-order did not change"
 
@@ -64,6 +81,24 @@ def check_drag(path, moved):
         assert pixel(x + 52 + 4, y + 34 + 4) == 0x49DFC2, (
             "dragged window title did not move with the pointer"
         )
+
+
+def check_board(path, dx=0, dy=0):
+    w, h, data = read_ppm(path)
+    origin_x, origin_y = w // 4 + 34 + dx, h // 8 + 109 + dy
+    colors = [0x121E2F, 0x49DFC2, 0xF8BE72, 0x9D9BF4]
+    # Independent behavioral oracle: the ELF computes these cells from
+    # four input tallies. Verify actual output, not a serial marker.
+    for row in range(8):
+        for col in range(16):
+            group = col // 4
+            expected = ((group + 1) & 3 or 1) if (
+                col % 2 == 0 and row + [2, 6, 4, 7][group] >= 8) else 0
+            x, y = origin_x + col * 4 + 1, origin_y + row * 4 + 1
+            offset = (y * w + x) * 3
+            assert int.from_bytes(data[offset:offset + 3], "big") == colors[expected], (
+                f"native Board output mismatch at cell {row},{col}"
+            )
 
 
 def main(directory):
@@ -106,7 +141,9 @@ def main(directory):
 
             command("qmp_capabilities")
             wait_for("SORVETH SPACE PROBE: ready")
+            wait_for("SORVETH SPACE PROBE: linked Board client frame accepted")
             capture("space-studio", 0, 0)
+            check_board(directory / "space-studio.ppm")
             key("tab", "SORVETH SPACE PROBE: studio resources")
             capture("space-studio-focus", 0, 1)
             key("spc", "SORVETH SPACE PROBE: research reading")
@@ -149,7 +186,11 @@ def main(directory):
             capture_drag("pointer-other-space", False)
             key("spc", "SORVETH SPACE PROBE: studio notes")
             capture_drag("pointer-restored", True)
-            print("Space VM: keyboard, z-order, Space switching, pointer raise and drag passed")
+            check_board(directory / "space-pointer-restored.ppm", 52, 34)
+            save_png(directory / "space-studio.ppm", directory / "space-studio.png")
+            save_png(directory / "space-pointer-restored.ppm",
+                     directory / "space-pointer-restored.png")
+            print("Space VM: keyboard, z-order, Space switching, pointer drag and native Board pixels passed")
 
 
 if __name__ == "__main__":

@@ -3814,18 +3814,20 @@ mod tests {
 
 /// Run the separately linked test ELF with independently audited RX code,
 /// RW/NX image data and RW/NX stack, then reclaim all of its frames.
-#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
-pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
+unsafe fn run_linked_image(bytes: &[u8]) -> Option<([u8; 132], u64)> {
     use crate::process_image::{materialize_segment, parse_with_load_bias};
 
-    fn verify() -> Option<()> {
+    fn verify(bytes: &[u8]) -> Option<([u8; 132], u64)> {
         let pool = &crate::FRAME_POOL;
         let pages = pool.status().ok()?.available_pages;
         let claims = pool.claim_count().ok()?;
         let process = unsafe { create_process_root(pool) }.ok()?;
         let (_, slot) = process_root(process)?;
         let bias = user_base(slot)?;
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/fixture.elf"));
         let layout = parse_with_load_bias(bytes, bias).ok()?;
         let code = layout.segments[0]?;
         let data = layout.segments[1]?;
@@ -3910,21 +3912,22 @@ pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
             )
         }
         .ok()?;
-        let output_matches = unsafe {
+        let output = unsafe {
             crate::root::with_physical_window(data_page.physical_address, |window| {
-                ptr::read_volatile(window.add(4).cast::<u32>()) == 0x534f_5257
+                let mut copied = [0u8; 132];
+                for (i, value) in copied.iter_mut().enumerate() {
+                    *value = ptr::read_volatile(window.add(4 + i));
+                }
+                copied
             })
         }
         .ok()?;
-        let stack_matches = unsafe {
+        let stack_word = unsafe {
             crate::root::with_physical_window(stack_page.physical_address, |window| {
-                ptr::read_volatile(window.add(PAGE as usize - 24).cast::<u64>()) == 0x534f_5257
+                ptr::read_volatile(window.add(PAGE as usize - 24).cast::<u64>())
             })
         }
         .ok()?;
-        if !output_matches || !stack_matches {
-            return None;
-        }
         unsafe { unmap_dynamic_aux_leaf(DynamicAuxLeaf::ImageData, process, data_page, pool) }
             .ok()?;
         unsafe { unmap_dynamic_process_stack_page(process, stack_page, pool) }.ok()?;
@@ -3936,8 +3939,23 @@ pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
         {
             return None;
         }
-        Some(())
+        Some((output, stack_word))
     }
 
-    verify().is_some()
+    verify(bytes)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
+    unsafe { run_linked_image(include_bytes!(concat!(env!("OUT_DIR"), "/fixture.elf"))) }
+        .is_some_and(|(output, stack)| {
+            output[..4] == 0x534f_5257u32.to_le_bytes() && stack == 0x534f_5257
+        })
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "qemu-space"))]
+pub(crate) unsafe fn run_space_board() -> Option<crate::space::ClientFrame> {
+    let (output, _) =
+        unsafe { run_linked_image(include_bytes!(concat!(env!("OUT_DIR"), "/space-board.elf"))) }?;
+    crate::space::ClientFrame::parse(output)
 }

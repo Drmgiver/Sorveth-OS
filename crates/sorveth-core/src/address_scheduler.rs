@@ -366,7 +366,10 @@ pub(crate) unsafe fn run_dynamic_user_process(
 }
 
 /// Run the separately linked test image under an audited, scheduler-selected root.
-#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
 pub(crate) unsafe fn run_linked_elf_fixture(
     process: Process,
     entry: u64,

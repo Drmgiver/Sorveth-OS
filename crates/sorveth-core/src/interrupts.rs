@@ -73,9 +73,15 @@ static RETURNABLE_RSP: AtomicU64 = AtomicU64::new(0);
 static EXPECTED_USER_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "qemu-user")]
 pub(crate) const SYS_PROBE_EXIT: u64 = 0x1000;
-#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
 const SYS_LINKED_FIXTURE_DONE: u64 = 0x1001;
-#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
 static EXPECTED_FIXTURE_EXIT_RIP: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(target_arch = "x86_64", feature = "qemu-user"))]
 static EXPECTED_USER_EXIT_RIP: AtomicU64 = AtomicU64::new(0);
@@ -510,7 +516,10 @@ pub(crate) unsafe fn run_returnable_user_exit(
 }
 
 /// Enter only the linked QEMU fixture, independently of the broker probe.
-#[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
 pub(crate) unsafe fn run_returnable_linked_fixture(
     entry: u64,
     stack: u64,
@@ -687,7 +696,7 @@ pub extern "efiapi" fn sorveth_user_int80_rust(
         crate::serial::write_line("FATAL: ring-3 trap came from wrong privilege");
         halt_fault();
     }
-    #[cfg(feature = "qemu-native-fixture")]
+    #[cfg(any(feature = "qemu-native-fixture", feature = "qemu-space"))]
     {
         let expected = EXPECTED_FIXTURE_EXIT_RIP.load(Ordering::Acquire);
         if expected != 0 || number == SYS_LINKED_FIXTURE_DONE {

@@ -40,7 +40,7 @@ cleanup() {
   fi
   if [[ -n "$ARTIFACT_DIR" ]]; then
     mkdir -p "$ARTIFACT_DIR"
-    find "$TMP" -maxdepth 1 -type f \( -name 'space-*.log' -o -name 'space-*.ppm' \) \
+    find "$TMP" -maxdepth 1 -type f \( -name 'space-*.log' -o -name 'space-*.ppm' -o -name 'space-*.png' \) \
       -exec cp -t "$ARTIFACT_DIR" {} +
   fi
   if [[ "$result" != 0 ]]; then
@@ -56,6 +56,10 @@ trap cleanup EXIT
 mkdir -p "$TMP/esp/EFI/BOOT"
 cp target/x86_64-unknown-uefi/release/sorveth-boot.efi "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$VARS" "$TMP/OVMF_VARS.fd"
+if [[ -n "$ARTIFACT_DIR" ]]; then
+  mkdir -p "$ARTIFACT_DIR"
+  cp "$TMP/esp/EFI/BOOT/BOOTX64.EFI" "$ARTIFACT_DIR/sorveth-space-bootx64.efi"
+fi
 
 timeout --signal=TERM --kill-after=5s 90s qemu-system-x86_64 \
   -machine q35 -m 512M -no-reboot -display none -vga std \
