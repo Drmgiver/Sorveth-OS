@@ -579,12 +579,9 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     );
     #[cfg(feature = "qemu-space")]
     {
-        // Drop unused bootstrap user mappings. Keep their empty roots
-        // until the test process manager is split from bootstrap readiness.
-        if unsafe { crate::process_roots::teardown_private_pages(&crate::FRAME_POOL) }.is_err() {
-            crate::serial::write_line("FATAL: Space bootstrap user mappings did not retire");
-            crate::halt_forever();
-        }
+        // The experiment's dynamic-root audit still depends on the
+        // bootstrap mappings being registered. Leave both roots idle;
+        // only the Board's scheduler-selected root runs user code here.
         let Some(frame) = (unsafe { crate::process_roots::run_space_board(None) }) else {
             crate::serial::write_line("FATAL: Space Board did not return a valid client frame");
             crate::halt_forever();
