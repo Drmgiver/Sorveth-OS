@@ -3818,10 +3818,10 @@ mod tests {
     target_arch = "x86_64",
     any(feature = "qemu-native-fixture", feature = "qemu-space")
 ))]
-unsafe fn run_linked_image(bytes: &[u8]) -> Option<([u8; 132], u64)> {
+unsafe fn run_linked_image(bytes: &[u8], input: Option<[u8; 4]>) -> Option<([u8; 133], u64)> {
     use crate::process_image::{materialize_segment, parse_with_load_bias};
 
-    fn verify(bytes: &[u8]) -> Option<([u8; 132], u64)> {
+    fn verify(bytes: &[u8], input: Option<[u8; 4]>) -> Option<([u8; 133], u64)> {
         let pool = &crate::FRAME_POOL;
         let pages = pool.status().ok()?.available_pages;
         let claims = pool.claim_count().ok()?;
@@ -3858,6 +3858,18 @@ unsafe fn run_linked_image(bytes: &[u8]) -> Option<([u8; 132], u64)> {
             data_bytes.get_mut(..data.memory_size as usize)?,
         )
         .ok()?;
+        // Space has a four-byte mailbox and four tallies before the
+        // fixed frame and returned view byte. The legacy fixture keeps
+        // its original four-byte input followed by its result.
+        let output_offset = if let Some(input) = input {
+            if data.file_size != 8 || data.memory_size != 8 + 133 {
+                return None;
+            }
+            data_bytes[..4].copy_from_slice(&input);
+            8
+        } else {
+            4
+        };
         let code_page =
             unsafe { map_dynamic_process_code_page(process, &code_bytes, pool) }.ok()?;
         let stack_page = unsafe { map_dynamic_process_stack_page(process, pool) }.ok()?;
@@ -3914,9 +3926,9 @@ unsafe fn run_linked_image(bytes: &[u8]) -> Option<([u8; 132], u64)> {
         .ok()?;
         let output = unsafe {
             crate::root::with_physical_window(data_page.physical_address, |window| {
-                let mut copied = [0u8; 132];
+                let mut copied = [0u8; 133];
                 for (i, value) in copied.iter_mut().enumerate() {
-                    *value = ptr::read_volatile(window.add(4 + i));
+                    *value = ptr::read_volatile(window.add(output_offset + i));
                 }
                 copied
             })
@@ -3942,20 +3954,33 @@ unsafe fn run_linked_image(bytes: &[u8]) -> Option<([u8; 132], u64)> {
         Some((output, stack_word))
     }
 
-    verify(bytes)
+    verify(bytes, input)
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
 pub(crate) unsafe fn verify_linked_elf_fixture() -> bool {
-    unsafe { run_linked_image(include_bytes!(concat!(env!("OUT_DIR"), "/fixture.elf"))) }
-        .is_some_and(|(output, stack)| {
-            output[..4] == 0x534f_5257u32.to_le_bytes() && stack == 0x534f_5257
-        })
+    unsafe {
+        run_linked_image(
+            include_bytes!(concat!(env!("OUT_DIR"), "/fixture.elf")),
+            None,
+        )
+    }
+    .is_some_and(|(output, stack)| {
+        output[..4] == 0x534f_5257u32.to_le_bytes() && stack == 0x534f_5257
+    })
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-space"))]
-pub(crate) unsafe fn run_space_board() -> Option<crate::space::ClientFrame> {
-    let (output, _) =
-        unsafe { run_linked_image(include_bytes!(concat!(env!("OUT_DIR"), "/space-board.elf"))) }?;
-    crate::space::ClientFrame::parse(output)
+pub(crate) unsafe fn run_space_board(previous: Option<u8>) -> Option<crate::space::ClientFrame> {
+    if previous.is_some_and(|selection| selection > 4) {
+        return None;
+    }
+    let input = [1, previous.unwrap_or(0), u8::from(previous.is_some()), 0];
+    let (output, _) = unsafe {
+        run_linked_image(
+            include_bytes!(concat!(env!("OUT_DIR"), "/space-board.elf")),
+            Some(input),
+        )
+    }?;
+    crate::space::ClientFrame::parse(output[..132].try_into().ok()?, output[132])
 }

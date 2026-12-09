@@ -83,7 +83,7 @@ def check_drag(path, moved):
         )
 
 
-def check_board(path, dx=0, dy=0):
+def check_board(path, dx=0, dy=0, selected=0):
     w, h, data = read_ppm(path)
     origin_x, origin_y = w // 4 + 34 + dx, h // 8 + 109 + dy
     colors = [0x121E2F, 0x49DFC2, 0xF8BE72, 0x9D9BF4]
@@ -94,6 +94,11 @@ def check_board(path, dx=0, dy=0):
             group = col // 4
             expected = ((group + 1) & 3 or 1) if (
                 col % 2 == 0 and row + [2, 6, 4, 7][group] >= 8) else 0
+            if selected and expected:
+                if group + 1 == selected:
+                    expected = 3
+                elif expected == 3:
+                    expected = 1
             x, y = origin_x + col * 4 + 1, origin_y + row * 4 + 1
             offset = (y * w + x) * 3
             assert int.from_bytes(data[offset:offset + 3], "big") == colors[expected], (
@@ -138,6 +143,8 @@ def main(directory):
                 offset = len(serial.read_text(errors="replace"))
                 command("human-monitor-command", {"command-line": f"sendkey {name} 100"})
                 wait_for(mark, offset)
+                # Allow the injected key to break before another press.
+                time.sleep(0.13)
 
             command("qmp_capabilities")
             wait_for("SORVETH SPACE PROBE: ready")
@@ -146,8 +153,10 @@ def main(directory):
             check_board(directory / "space-studio.ppm")
             key("tab", "SORVETH SPACE PROBE: studio resources")
             capture("space-studio-focus", 0, 1)
+            key("ret", "SORVETH SPACE PROBE: Board input not focused")
             key("spc", "SORVETH SPACE PROBE: research reading")
             capture("space-research", 1, 0)
+            key("ret", "SORVETH SPACE PROBE: Board input not focused")
             key("spc", "SORVETH SPACE PROBE: studio resources")
             capture("space-studio-return", 0, 1)
             def pointer(events, mark):
@@ -187,10 +196,19 @@ def main(directory):
             key("spc", "SORVETH SPACE PROBE: studio notes")
             capture_drag("pointer-restored", True)
             check_board(directory / "space-pointer-restored.ppm", 52, 34)
+            # Re-entering the ELF for every event must carry its returned
+            # selection forward through fresh process roots, then wrap.
+            for attempt, selected in enumerate((1, 2, 3, 4, 1)):
+                key("ret", "SORVETH SPACE PROBE: linked Board event frame accepted")
+                name = f"board-input-{attempt}"
+                capture_drag(name, True)
+                check_board(directory / f"space-{name}.ppm", 52, 34, selected)
+            save_png(directory / "space-board-input-1.ppm",
+                     directory / "space-board-interactive.png")
             save_png(directory / "space-studio.ppm", directory / "space-studio.png")
             save_png(directory / "space-pointer-restored.ppm",
                      directory / "space-pointer-restored.png")
-            print("Space VM: keyboard, z-order, Space switching, pointer drag and native Board pixels passed")
+            print("Space VM: keyboard, z-order, Space switching, pointer drag and repeated native Board input passed")
 
 
 if __name__ == "__main__":

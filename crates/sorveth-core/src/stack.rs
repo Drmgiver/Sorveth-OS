@@ -579,14 +579,16 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     );
     #[cfg(feature = "qemu-space")]
     {
-        let Some(frame) = (unsafe { crate::process_roots::run_space_board() }) else {
+        // Drop unused bootstrap user mappings. Keep their empty roots
+        // until the test process manager is split from bootstrap readiness.
+        if unsafe { crate::process_roots::teardown_private_pages(&crate::FRAME_POOL) }.is_err() {
+            crate::serial::write_line("FATAL: Space bootstrap user mappings did not retire");
+            crate::halt_forever();
+        }
+        let Some(frame) = (unsafe { crate::process_roots::run_space_board(None) }) else {
             crate::serial::write_line("FATAL: Space Board did not return a valid client frame");
             crate::halt_forever();
         };
-        if unsafe { crate::process_roots::teardown_address_spaces(&crate::FRAME_POOL) }.is_err() {
-            crate::serial::write_line("FATAL: Space bootstrap roots did not retire");
-            crate::halt_forever();
-        }
         crate::serial::write_line("SORVETH SPACE PROBE: linked Board client frame accepted");
         crate::space::run(&boot.framebuffer, frame);
     }

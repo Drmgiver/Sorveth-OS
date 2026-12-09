@@ -12,6 +12,7 @@ const TEXT: u32 = 0xeaf3fc;
 enum Action {
     FocusNext,
     SwitchSpace,
+    AdvanceBoard,
 }
 
 trait Surface {
@@ -19,17 +20,17 @@ trait Surface {
     fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, color: u32);
 }
 
-// One-shot QEMU client frame, not a stable app ABI. The loader copies only
-// these bytes from the audited data page; it never shares the framebuffer.
-pub(crate) struct ClientFrame([u8; 132]);
+// QEMU client output, not a stable app ABI. The loader copies only the
+// fixed frame and its selection byte from the audited private data page.
+pub(crate) struct ClientFrame([u8; 132], u8);
 
 impl ClientFrame {
-    pub(crate) fn parse(bytes: [u8; 132]) -> Option<Self> {
+    pub(crate) fn parse(bytes: [u8; 132], selection: u8) -> Option<Self> {
         let (header, pixels) = bytes.split_at(4);
-        if header != [1, 16, 8, 16] || pixels.iter().any(|&p| p > 3) {
+        if header != [1, 16, 8, 16] || selection > 4 || pixels.iter().any(|&p| p > 3) {
             return None;
         }
-        Some(Self(bytes))
+        Some(Self(bytes, selection))
     }
 
     fn draw(&self, x: u32, y: u32, surface: &mut impl Surface) {
@@ -65,6 +66,15 @@ impl Scene {
                 self.active ^= 1;
                 self.drag = None;
             }
+            Action::AdvanceBoard => {}
+        }
+    }
+
+    fn board_selection(&self) -> Option<u8> {
+        if self.active == 0 && self.focus[0] == 0 {
+            self.board.as_ref().map(|frame| frame.1)
+        } else {
+            None
         }
     }
 
@@ -124,6 +134,9 @@ impl Scene {
         }
         surface.text(16, height.saturating_sub(46), "TAB FOCUS", 1, TEXT);
         surface.text(16, height.saturating_sub(30), "SPACE SWITCH", 1, TEXT);
+        if self.board_selection().is_some() {
+            surface.text(16, height.saturating_sub(14), "ENTER NEXT BAR", 1, TEXT);
+        }
 
         let focused = self.focus[self.active];
         for id in [focused ^ 1, focused] {
@@ -230,6 +243,7 @@ impl Keyboard {
         match (self.translated, byte) {
             (true, 0x0f) | (false, 0x0d) => Some(Action::FocusNext),
             (true, 0x39) | (false, 0x29) => Some(Action::SwitchSpace),
+            (true, 0x1c) | (false, 0x5a) => Some(Action::AdvanceBoard),
             _ => None,
         }
     }
@@ -371,6 +385,24 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
             continue;
         }
         if let Some(action) = keyboard.feed(byte) {
+            if action == Action::AdvanceBoard {
+                let Some(previous) = scene.board_selection() else {
+                    crate::serial::write_line("SORVETH SPACE PROBE: Board input not focused");
+                    continue;
+                };
+                let Some(board) =
+                    (unsafe { crate::process_roots::run_space_board(Some(previous)) })
+                else {
+                    // Probe failures can leave owned frames live. Stop rather
+                    // than running another request on an unverified allocator.
+                    crate::serial::write_line("FATAL: Space Board event did not finish cleanly");
+                    crate::halt_forever();
+                };
+                scene.board = Some(board);
+                scene.draw(fb.width, fb.height, &mut surface);
+                crate::serial::write_line("SORVETH SPACE PROBE: linked Board event frame accepted");
+                continue;
+            }
             scene.apply(action);
             scene.draw(fb.width, fb.height, &mut surface);
             crate::serial::write_line(match (scene.active, scene.focus[scene.active]) {
@@ -436,6 +468,8 @@ mod tests {
         assert_eq!(keyboard.feed(0x0f), Some(Action::FocusNext));
         assert_eq!(keyboard.feed(0x8f), None);
         assert_eq!(keyboard.feed(0x29), None);
+        assert_eq!(keyboard.feed(0x1c), Some(Action::AdvanceBoard));
+        assert_eq!(keyboard.feed(0x9c), None);
         let mut keyboard = Keyboard::default();
         assert_eq!(keyboard.feed(0x0d), Some(Action::FocusNext));
         assert_eq!(keyboard.feed(0xf0), None);
@@ -443,6 +477,27 @@ mod tests {
         assert_eq!(keyboard.feed(0xe0), None);
         assert_eq!(keyboard.feed(0x39), None);
         assert_eq!(keyboard.feed(0x29), Some(Action::SwitchSpace));
+        assert_eq!(keyboard.feed(0x5a), Some(Action::AdvanceBoard));
+        assert_eq!(keyboard.feed(0xf0), None);
+        assert_eq!(keyboard.feed(0x5a), None);
+    }
+
+    #[test]
+    fn board_events_only_target_the_focused_studio_notes() {
+        let mut frame = [0; 132];
+        frame[..4].copy_from_slice(&[1, 16, 8, 16]);
+        let mut scene = Scene {
+            board: ClientFrame::parse(frame, 2),
+            ..Scene::default()
+        };
+        assert_eq!(scene.board_selection(), Some(2));
+        scene.apply(Action::FocusNext);
+        assert_eq!(scene.board_selection(), None);
+        scene.apply(Action::SwitchSpace);
+        assert_eq!(scene.board_selection(), None);
+        scene.apply(Action::SwitchSpace);
+        scene.apply(Action::FocusNext);
+        assert_eq!(scene.board_selection(), Some(2));
     }
     #[test]
     fn ps2_packets_decode_signed_axes_and_keep_button_on_overflow() {
@@ -522,11 +577,12 @@ mod tests {
         let mut bytes = [0; 132];
         bytes[..4].copy_from_slice(&[1, 16, 8, 16]);
         bytes[27] = 3;
-        assert!(ClientFrame::parse(bytes).is_some());
+        assert!(ClientFrame::parse(bytes, 4).is_some());
+        assert!(ClientFrame::parse(bytes, 5).is_none());
         for (index, value) in [(0, 2), (1, 0), (2, 255), (3, 32), (27, 4)] {
             let mut bad = bytes;
             bad[index] = value;
-            assert!(ClientFrame::parse(bad).is_none());
+            assert!(ClientFrame::parse(bad, 0).is_none());
         }
     }
 }

@@ -23,8 +23,14 @@ native app that draws a small chart from its own data at CPL3. The compositor
 copies a tightly bounded versioned frame from the app's audited data page
 before reclaiming its root. The app cannot map the framebuffer. The VM test
 checks every chart cell in real guest pixels before and after dragging and
-switching Spaces. No model or network participates.
+switching Spaces. Press Enter with Studio Notes focused to highlight the
+next bar. The compositor delivers a bounded event packet to a fresh app
+root, and the app chooses the next selection and draws the next frame.
+The kernel carries only the validated returned selection and pixels across
+these invocations. The guest test checks all four selections, wraparound,
+and rejection when another window or Space has focus. No model or network
+participates.
 
-This is a kernel-hosted compositor and a one-frame app, not a public ABI or
-finished desktop. Native client input/events, app launching beyond the boot
-demo, writable resources, and persistence remain next.
+This is a kernel-hosted compositor and a run-to-completion app experiment,
+not a public ABI or finished desktop. Long-lived app tasks, launching other
+apps, writable resources, and persistence remain next.
