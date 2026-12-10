@@ -13,6 +13,8 @@ enum Action {
     FocusNext,
     SwitchSpace,
     AdvanceBoard,
+    CloseFocused,
+    OpenBoard,
 }
 
 trait Surface {
@@ -47,9 +49,9 @@ impl ClientFrame {
     }
 }
 
-#[derive(Default)]
 struct Scene {
     active: usize,
+    opened: [u8; 2],
     focus: [usize; 2],
     positions: [[Option<(u32, u32)>; 2]; 2],
     pointer: Option<(u32, u32)>,
@@ -58,20 +60,70 @@ struct Scene {
     board: Option<ClientFrame>,
 }
 
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            opened: [0b11; 2],
+            focus: [0; 2],
+            positions: [[None; 2]; 2],
+            pointer: None,
+            pressed: false,
+            drag: None,
+            board: None,
+        }
+    }
+}
+
 impl Scene {
+    fn is_open(&self, id: usize) -> bool {
+        self.opened[self.active] & (1 << id) != 0
+    }
+
+    fn focused(&self) -> Option<usize> {
+        let id = self.focus[self.active];
+        self.is_open(id).then_some(id)
+    }
+
+    fn show_board(&mut self, frame: ClientFrame) {
+        debug_assert_eq!(self.active, 0);
+        self.board = Some(frame);
+        self.opened[0] |= 1;
+        self.focus[0] = 0;
+    }
+
+    fn close_focused(&mut self) {
+        let Some(id) = self.focused() else {
+            return;
+        };
+        self.opened[self.active] &= !(1 << id);
+        self.positions[self.active][id] = None;
+        self.focus[self.active] = id ^ 1;
+        self.drag = None;
+        if self.active == 0 && id == 0 {
+            self.board = None;
+        }
+    }
+
     fn apply(&mut self, action: Action) {
         match action {
-            Action::FocusNext => self.focus[self.active] ^= 1,
+            Action::FocusNext => {
+                let other = self.focus[self.active] ^ 1;
+                if self.is_open(other) {
+                    self.focus[self.active] = other;
+                }
+            }
             Action::SwitchSpace => {
                 self.active ^= 1;
                 self.drag = None;
             }
-            Action::AdvanceBoard => {}
+            Action::CloseFocused => self.close_focused(),
+            Action::AdvanceBoard | Action::OpenBoard => {}
         }
     }
 
     fn board_selection(&self) -> Option<u8> {
-        if self.active == 0 && self.focus[0] == 0 {
+        if self.active == 0 && self.focused() == Some(0) {
             self.board.as_ref().map(|frame| frame.1)
         } else {
             None
@@ -93,6 +145,9 @@ impl Scene {
         if event.left && !self.pressed {
             let focus = self.focus[self.active];
             for id in [focus, focus ^ 1] {
+                if !self.is_open(id) {
+                    continue;
+                }
                 let (wx, wy) = self.position(id, w, h);
                 if (wx..wx + w / 2).contains(&x) && (wy..wy + h / 2).contains(&y) {
                     self.focus[self.active] = id;
@@ -132,14 +187,23 @@ impl Scene {
             );
             surface.text(18, row + 10, title, 2, if active { INK } else { TEXT });
         }
-        surface.text(16, height.saturating_sub(46), "TAB FOCUS", 1, TEXT);
-        surface.text(16, height.saturating_sub(30), "SPACE SWITCH", 1, TEXT);
+        surface.text(16, height - 78, "TAB FOCUS", 1, TEXT);
+        surface.text(16, height - 62, "SPACE SWITCH", 1, TEXT);
+        if self.active == 0 {
+            surface.text(16, height - 46, "B STUDY BOARD", 1, TEXT);
+        }
+        if self.focused().is_some() {
+            surface.text(16, height - 30, "ESC CLOSE", 1, TEXT);
+        }
         if self.board_selection().is_some() {
-            surface.text(16, height.saturating_sub(14), "ENTER NEXT BAR", 1, TEXT);
+            surface.text(16, height - 14, "ENTER NEXT BAR", 1, TEXT);
         }
 
         let focused = self.focus[self.active];
         for id in [focused ^ 1, focused] {
+            if !self.is_open(id) {
+                continue;
+            }
             let (x, y) = self.position(id, width, height);
             surface.rect(x + 5, y + 7, width / 2, height / 2, 0x080d16);
             surface.rect(x, y, width / 2, height / 2, UNFOCUSED);
@@ -219,6 +283,7 @@ struct Keyboard {
     extended: bool,
     released: bool,
     translated: bool,
+    close_held: bool,
 }
 
 impl Keyboard {
@@ -234,16 +299,28 @@ impl Keyboard {
             }
             _ => {}
         }
-        let skip = self.extended || self.released;
-        self.extended = false;
-        self.released = false;
-        if skip {
+        let extended = core::mem::take(&mut self.extended);
+        let released = core::mem::take(&mut self.released);
+        if extended {
             return None;
+        }
+        let close_scan = if self.translated { 0x01 } else { 0x76 };
+        if (self.translated && byte == 0x81) || (released && byte == close_scan) {
+            self.close_held = false;
+            return None;
+        }
+        if released {
+            return None;
+        }
+        if byte == close_scan {
+            return (!core::mem::replace(&mut self.close_held, true))
+                .then_some(Action::CloseFocused);
         }
         match (self.translated, byte) {
             (true, 0x0f) | (false, 0x0d) => Some(Action::FocusNext),
             (true, 0x39) | (false, 0x29) => Some(Action::SwitchSpace),
             (true, 0x1c) | (false, 0x5a) => Some(Action::AdvanceBoard),
+            (true, 0x30) | (false, 0x32) => Some(Action::OpenBoard),
             _ => None,
         }
     }
@@ -403,13 +480,33 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                 crate::serial::write_line("SORVETH SPACE PROBE: linked Board event frame accepted");
                 continue;
             }
+            if action == Action::OpenBoard {
+                if scene.active != 0 {
+                    crate::serial::write_line("SORVETH SPACE PROBE: Board launch outside Studio");
+                    continue;
+                }
+                if !scene.is_open(0) {
+                    let Some(frame) = (unsafe { crate::process_roots::run_space_board(None) })
+                    else {
+                        crate::serial::write_line("FATAL: Space Board relaunch failed");
+                        crate::halt_forever();
+                    };
+                    scene.show_board(frame);
+                    scene.draw(fb.width, fb.height, &mut surface);
+                    crate::serial::write_line("SORVETH SPACE PROBE: linked Board reopened");
+                    continue;
+                }
+                scene.focus[0] = 0;
+            }
             scene.apply(action);
             scene.draw(fb.width, fb.height, &mut surface);
-            crate::serial::write_line(match (scene.active, scene.focus[scene.active]) {
-                (0, 0) => "SORVETH SPACE PROBE: studio notes",
-                (0, _) => "SORVETH SPACE PROBE: studio resources",
-                (1, 0) => "SORVETH SPACE PROBE: research reading",
-                _ => "SORVETH SPACE PROBE: research references",
+            crate::serial::write_line(match (scene.active, scene.focused()) {
+                (0, Some(0)) => "SORVETH SPACE PROBE: studio notes",
+                (0, Some(_)) => "SORVETH SPACE PROBE: studio resources",
+                (0, None) => "SORVETH SPACE PROBE: studio empty",
+                (1, Some(0)) => "SORVETH SPACE PROBE: research reading",
+                (1, Some(_)) => "SORVETH SPACE PROBE: research references",
+                _ => "SORVETH SPACE PROBE: research empty",
             });
         }
     }
@@ -480,6 +577,53 @@ mod tests {
         assert_eq!(keyboard.feed(0x5a), Some(Action::AdvanceBoard));
         assert_eq!(keyboard.feed(0xf0), None);
         assert_eq!(keyboard.feed(0x5a), None);
+    }
+
+    #[test]
+    fn closes_only_visible_windows_and_reopens_board_with_fresh_state() {
+        let mut pixels = [0; 132];
+        pixels[..4].copy_from_slice(&[1, 16, 8, 16]);
+        let mut scene = Scene::default();
+        scene.show_board(ClientFrame::parse(pixels, 3).unwrap());
+        scene.positions[0][0] = Some((300, 150));
+        scene.apply(Action::CloseFocused);
+        assert_eq!(scene.focused(), Some(1));
+        assert!(scene.board.is_none());
+        assert_eq!(scene.positions[0][0], None);
+        scene.apply(Action::FocusNext);
+        assert_eq!(scene.focused(), Some(1));
+        scene.apply(Action::CloseFocused);
+        scene.apply(Action::CloseFocused);
+        let mut empty = Recorder::default();
+        scene.draw(800, 600, &mut empty);
+        assert!(empty.labels.is_empty());
+        assert_eq!(scene.focused(), None);
+        scene.apply(Action::SwitchSpace);
+        assert_eq!(scene.focused(), Some(0));
+        scene.apply(Action::SwitchSpace);
+        scene.show_board(ClientFrame::parse(pixels, 0).unwrap());
+        assert_eq!(scene.board_selection(), Some(0));
+        assert_eq!(scene.opened, [1, 3]);
+    }
+
+    #[test]
+    fn close_action_does_not_repeat_while_held() {
+        let mut key = Keyboard {
+            translated: true,
+            ..Keyboard::default()
+        };
+        assert_eq!(key.feed(0x01), Some(Action::CloseFocused));
+        assert_eq!(key.feed(0x01), None);
+        assert_eq!(key.feed(0x81), None);
+        assert_eq!(key.feed(0x01), Some(Action::CloseFocused));
+        assert_eq!(key.feed(0x30), Some(Action::OpenBoard));
+        let mut key = Keyboard::default();
+        assert_eq!(key.feed(0x76), Some(Action::CloseFocused));
+        assert_eq!(key.feed(0x76), None);
+        assert_eq!(key.feed(0xf0), None);
+        assert_eq!(key.feed(0x76), None);
+        assert_eq!(key.feed(0x76), Some(Action::CloseFocused));
+        assert_eq!(key.feed(0x32), Some(Action::OpenBoard));
     }
 
     #[test]

@@ -31,6 +31,12 @@ these invocations. The guest test checks all four selections, wraparound,
 and rejection when another window or Space has focus. No model or network
 participates.
 
+Escape closes the focused window; holding it does not close the next window.
+Press B in Studio to open a fresh Study Board or focus it if already open.
+CI closes all windows in both Spaces and checks every work-area pixel before
+exporting the actual bare Studio screenshot. It then reopens Study Board
+and checks first-frame and input pixels again.
+
 This is a kernel-hosted compositor and a run-to-completion app experiment,
 not a public ABI or finished desktop. Long-lived app tasks, launching other
 apps, writable resources, and persistence remain next.

@@ -66,6 +66,18 @@ def check_scene(path, active, focus):
     assert pixel(x, y) == (mint if focus else 0x121E2F), "window z-order did not change"
 
 
+def check_empty_desktop(path, active):
+    w, h, data = read_ppm(path)
+    first_column = w // 4
+    expected = bytes.fromhex("101827") * (w - first_column)
+    assert all(data[(y * w + first_column) * 3:(y + 1) * w * 3] == expected
+               for y in range(h)), "a window, cursor or shadow remains outside the rail"
+    for row in range(2):
+        offset = ((94 + row * 40) * w + 13) * 3
+        assert int.from_bytes(data[offset:offset + 3], "big") == (
+            0x49DFC2 if row == active else 0x101827), "missing native Space selection"
+
+
 def check_drag(path, moved):
     w, h, data = read_ppm(path)
 
@@ -208,7 +220,31 @@ def main(directory):
             save_png(directory / "space-studio.ppm", directory / "space-studio.png")
             save_png(directory / "space-pointer-restored.ppm",
                      directory / "space-pointer-restored.png")
-            print("Space VM: keyboard, z-order, Space switching, pointer drag and repeated native Board input passed")
+            key("esc", "SORVETH SPACE PROBE: studio resources")
+            key("esc", "SORVETH SPACE PROBE: studio empty")
+            key("spc", "SORVETH SPACE PROBE: research reading")
+            key("esc", "SORVETH SPACE PROBE: research references")
+            key("esc", "SORVETH SPACE PROBE: research empty")
+            key("b", "SORVETH SPACE PROBE: Board launch outside Studio")
+            # Park the cursor in the rail, then check the entire work area.
+            move(-80, 0)
+            move(-80, 0)
+            for active, name in ((1, "space-research-empty"), (0, "space-desktop")):
+                if active == 0:
+                    key("spc", "SORVETH SPACE PROBE: studio empty")
+                path = directory / f"{name}.ppm"
+                command("screendump", {"filename": str(path)})
+                check_empty_desktop(path, active)
+            key("b", "SORVETH SPACE PROBE: linked Board reopened")
+            reopened = directory / "space-board-reopened.ppm"
+            command("screendump", {"filename": str(reopened)})
+            check_board(reopened)
+            key("ret", "SORVETH SPACE PROBE: linked Board event frame accepted")
+            command("screendump", {"filename": str(reopened)})
+            check_board(reopened, selected=1)
+            key("esc", "SORVETH SPACE PROBE: studio empty")
+            save_png(directory / "space-desktop.ppm", directory / "space-desktop.png")
+            print("Space VM: keyboard, z-order, Space switching, pointer drag, repeated Board input, empty Spaces and relaunch passed")
 
 
 if __name__ == "__main__":

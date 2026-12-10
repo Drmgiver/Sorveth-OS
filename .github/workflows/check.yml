@@ -65,6 +65,7 @@ jobs:
             ${{ runner.temp }}/sorveth-qemu/space-studio.png
             ${{ runner.temp }}/sorveth-qemu/space-pointer-restored.png
             ${{ runner.temp }}/sorveth-qemu/space-board-interactive.png
+            ${{ runner.temp }}/sorveth-qemu/space-desktop.png
           if-no-files-found: error
       - name: Preserve boot diagnostics (including failures)
         if: always()
