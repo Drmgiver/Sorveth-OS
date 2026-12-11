@@ -12,6 +12,7 @@ members = [
   "crates/sorveth-broker",
   "crates/sorveth-core",
   "crates/sorveth-boot",
+  "crates/sorveth-note",
 ]
 
 [workspace.package]

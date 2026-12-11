@@ -1,0 +1,246 @@
+#![no_std]
+
+//! Experimental two-slot record for one portable UTF-8 note. This crate only
+//! plans writes; it has no disk access and cannot grant any storage authority.
+
+pub const SLOT_SIZE: usize = 512;
+pub const MAX_TEXT_BYTES: usize = 492;
+pub type Slot = [u8; SLOT_SIZE];
+
+const MAGIC: [u8; 8] = *b"SVNOTE\r\n";
+const VERSION: u16 = 1;
+const PAYLOAD: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Incompatible,
+    NoIntactCopy,
+    ConflictingCopies,
+    GenerationExhausted,
+    TooLong,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision<'a> {
+    pub generation: u32,
+    pub text: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Write {
+    pub index: usize,
+    pub bytes: Slot,
+}
+
+enum Read<'a> {
+    Blank,
+    Incompatible,
+    Damaged,
+    Valid(Revision<'a>),
+}
+
+fn checksum(bytes: &Slot) -> u32 {
+    let mut crc = !0u32;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let byte = if (16..20).contains(&i) { 0 } else { byte };
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+fn inspect(slot: &Slot) -> Read<'_> {
+    if slot.iter().all(|&byte| byte == 0) {
+        return Read::Blank;
+    }
+    if slot[..8] != MAGIC || u16::from_le_bytes([slot[8], slot[9]]) != VERSION {
+        return Read::Incompatible;
+    }
+    let len = usize::from(u16::from_le_bytes([slot[10], slot[11]]));
+    let generation = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]);
+    let expected = u32::from_le_bytes([slot[16], slot[17], slot[18], slot[19]]);
+    if len > MAX_TEXT_BYTES || generation == 0 || checksum(slot) != expected {
+        return Read::Damaged;
+    }
+    let end = PAYLOAD + len;
+    if slot[end..].iter().any(|&byte| byte != 0) {
+        return Read::Damaged;
+    }
+    match core::str::from_utf8(&slot[PAYLOAD..end]) {
+        Ok(text) => Read::Valid(Revision { generation, text }),
+        Err(_) => Read::Damaged,
+    }
+}
+
+fn latest(slots: &[Slot; 2]) -> Result<Option<(usize, Revision<'_>)>, Error> {
+    use Read::*;
+    let (a, b) = (inspect(&slots[0]), inspect(&slots[1]));
+    match (a, b) {
+        (Incompatible, Valid(r)) => Ok(Some((1, r))),
+        (Valid(r), Incompatible) => Ok(Some((0, r))),
+        (Incompatible, _) | (_, Incompatible) => Err(Error::Incompatible),
+        (Blank, Blank) => Ok(None),
+        (Valid(a), Valid(b)) if a.generation == b.generation && a != b => {
+            Err(Error::ConflictingCopies)
+        }
+        (Valid(a), Valid(b)) if b.generation > a.generation => Ok(Some((1, b))),
+        (Valid(a), _) => Ok(Some((0, a))),
+        (_, Valid(b)) => Ok(Some((1, b))),
+        _ => Err(Error::NoIntactCopy),
+    }
+}
+
+/// Recover text without modifying the supplied storage. A nonblank disk with
+/// no intact supported revision is never reported as a new empty note.
+pub fn open(slots: &[Slot; 2]) -> Result<Option<Revision<'_>>, Error> {
+    Ok(latest(slots)?.map(|(_, revision)| revision))
+}
+
+/// Plan exactly one write, preserving the newest intact slot. The caller must
+/// have authorized this disk, serialize writers, flush the write and handle I/O
+/// failure; a plan is not proof of durability. Unknown data is never overwritten.
+pub fn plan_save(slots: &[Slot; 2], text: &str) -> Result<Write, Error> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(Error::TooLong);
+    }
+    let (index, generation) = match latest(slots)? {
+        Some((current, revision)) => (
+            1 - current,
+            revision
+                .generation
+                .checked_add(1)
+                .ok_or(Error::GenerationExhausted)?,
+        ),
+        None => (0, 1),
+    };
+    if matches!(inspect(&slots[index]), Read::Incompatible) {
+        return Err(Error::Incompatible);
+    }
+    let mut bytes = [0; SLOT_SIZE];
+    bytes[..8].copy_from_slice(&MAGIC);
+    bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    bytes[10..12].copy_from_slice(&(text.len() as u16).to_le_bytes());
+    bytes[12..16].copy_from_slice(&generation.to_le_bytes());
+    bytes[PAYLOAD..PAYLOAD + text.len()].copy_from_slice(text.as_bytes());
+    let crc = checksum(&bytes);
+    bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+    Ok(Write { index, bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn save(slots: &mut [Slot; 2], text: &str) -> usize {
+        let plan = plan_save(slots, text).unwrap();
+        slots[plan.index] = plan.bytes;
+        plan.index
+    }
+
+    #[test]
+    fn blank_and_saved_empty_are_distinct_and_slots_alternate() {
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        assert_eq!(open(&slots), Ok(None));
+        assert_eq!(save(&mut slots, ""), 0);
+        assert_eq!(
+            open(&slots),
+            Ok(Some(Revision {
+                generation: 1,
+                text: ""
+            }))
+        );
+        assert_eq!(save(&mut slots, "Studio\n雪"), 1);
+        assert_eq!(save(&mut slots, "Research"), 0);
+        assert_eq!(
+            open(&slots),
+            Ok(Some(Revision {
+                generation: 3,
+                text: "Research"
+            }))
+        );
+    }
+
+    #[test]
+    fn every_single_byte_fault_in_newest_recovers_previous_revision() {
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        save(&mut slots, "previous");
+        save(&mut slots, "newest");
+        for i in 0..SLOT_SIZE {
+            let mut faulty = slots;
+            faulty[1][i] ^= 1;
+            assert_eq!(open(&faulty).unwrap().unwrap().text, "previous", "{i}");
+        }
+    }
+
+    #[test]
+    fn interrupted_write_cannot_turn_a_draft_into_an_empty_note() {
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        save(&mut slots, "committed");
+        let plan = plan_save(&slots, "a longer uncommitted edit").unwrap();
+        slots[plan.index][..23].copy_from_slice(&plan.bytes[..23]);
+        assert_eq!(open(&slots).unwrap().unwrap().text, "committed");
+        assert_eq!(save(&mut slots, "retry"), 1);
+        assert_eq!(open(&slots).unwrap().unwrap().text, "retry");
+    }
+
+    #[test]
+    fn unknown_version_is_read_around_but_never_overwritten() {
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        save(&mut slots, "known");
+        slots[1] = slots[0];
+        slots[1][8] = 2;
+        assert_eq!(open(&slots).unwrap().unwrap().text, "known");
+        assert_eq!(plan_save(&slots, "do not write"), Err(Error::Incompatible));
+        slots[0] = [0; SLOT_SIZE];
+        assert_eq!(open(&slots), Err(Error::Incompatible));
+    }
+
+    #[test]
+    fn bounds_apply_to_bytes_without_truncation() {
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        let input = [b'x'; MAX_TEXT_BYTES + 1];
+        let text = core::str::from_utf8(&input[..MAX_TEXT_BYTES]).unwrap();
+        save(&mut slots, text);
+        assert_eq!(open(&slots).unwrap().unwrap().text, text);
+        assert_eq!(
+            plan_save(&slots, core::str::from_utf8(&input).unwrap()),
+            Err(Error::TooLong)
+        );
+    }
+
+    #[test]
+    fn conflicting_generation_refuses_to_pick_a_winner() {
+        let blank = [[0; SLOT_SIZE]; 2];
+        let slots = [
+            plan_save(&blank, "one").unwrap().bytes,
+            plan_save(&blank, "two").unwrap().bytes,
+        ];
+        assert_eq!(open(&slots), Err(Error::ConflictingCopies));
+        assert_eq!(plan_save(&slots, "three"), Err(Error::ConflictingCopies));
+    }
+
+    #[test]
+    fn wire_format_matches_independent_crc_vector_and_rejects_invalid_utf8() {
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        save(&mut slots, "abc");
+        assert_eq!(&slots[0][16..20], &0x288e_703bu32.to_le_bytes());
+        slots[0][PAYLOAD] = 0xff;
+        let crc = checksum(&slots[0]);
+        slots[0][16..20].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(open(&slots), Err(Error::NoIntactCopy));
+    }
+
+    #[test]
+    fn damaged_only_is_not_blank_and_counters_do_not_wrap() {
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        save(&mut slots, "last");
+        slots[0][12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let crc = checksum(&slots[0]);
+        slots[0][16..20].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(plan_save(&slots, "next"), Err(Error::GenerationExhausted));
+        slots[0][PAYLOAD] ^= 1;
+        assert_eq!(open(&slots), Err(Error::NoIntactCopy));
+    }
+}
