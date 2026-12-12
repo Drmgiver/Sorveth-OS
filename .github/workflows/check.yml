@@ -13,7 +13,9 @@ jobs:
           targets: x86_64-unknown-uefi
           components: rustfmt
       - name: Host unit tests
-        run: cargo test -p sorveth-abi -p sorveth-cap -p sorveth-memory -p sorveth-frames -p sorveth-paging -p sorveth-ipc -p sorveth-task -p sorveth-exchange -p sorveth-broker -p sorveth-core
+        run: cargo test -p sorveth-abi -p sorveth-cap -p sorveth-memory -p sorveth-frames -p sorveth-paging -p sorveth-ipc -p sorveth-task -p sorveth-exchange -p sorveth-broker -p sorveth-core -p sorveth-note
+      - name: Note fixture device identity test
+        run: cargo test -p sorveth-core --features qemu-note-disk note_disk::tests
       - name: Build and preflight independent native ELF fixture
         run: bash scripts/check-native-app-fixture.sh
       - name: Package independently linked app fixture
@@ -67,6 +69,10 @@ jobs:
             ${{ runner.temp }}/sorveth-qemu/space-board-interactive.png
             ${{ runner.temp }}/sorveth-qemu/space-desktop.png
           if-no-files-found: error
+      - name: Native note disk fixture across independent boots
+        env:
+          SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
+        run: bash scripts/smoke-note-disk.sh
       - name: Preserve boot diagnostics (including failures)
         if: always()
         uses: actions/upload-artifact@v4

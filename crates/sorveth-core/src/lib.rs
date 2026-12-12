@@ -13,6 +13,8 @@ mod interrupts;
 #[cfg(any(feature = "qemu-isolate-a", feature = "qemu-isolate-b"))]
 mod isolation;
 mod monitor;
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-disk"))]
+mod note_disk;
 #[cfg(any(feature = "qemu-native-fixture", feature = "qemu-space"))]
 mod process_image;
 mod process_roots;
@@ -367,6 +369,9 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     }
     // Never return into UEFI's stack. Both QEMU modes and the interactive
     // monitor execute on Sorveth's own statically retained kernel stack.
+    #[cfg(all(target_arch = "x86_64", feature = "qemu-note-disk"))]
+    note_disk::probe();
+    #[cfg(not(all(target_arch = "x86_64", feature = "qemu-note-disk")))]
     stack::enter(memory_summary, *boot)
 }
 

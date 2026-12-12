@@ -1,0 +1,245 @@
+//! Disposable PC/PIIX QEMU storage probe only. Never enabled on a normal
+//! kernel. No arbitrary LBA access, no firmware calls, no app permission.
+use core::arch::asm;
+use sorveth_note::{Slot, SLOT_SIZE};
+
+const BASE: u16 = 0x170;
+const ALT: u16 = 0x376;
+const SERIAL: &[u8; 20] = b"SVNOTE-VM-DATA-ONLY ";
+const TEXT: &str = "Sorveth native disk probe";
+const BUSY: u8 = 0x80;
+const DRQ: u8 = 8;
+const ERROR: u8 = 0x21;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    Unsupported,
+    WrongDevice,
+    Timeout,
+    Device,
+    Record,
+}
+
+unsafe fn out8(p: u16, v: u8) {
+    asm!("out dx, al", in("dx") p, in("al") v, options(nomem, nostack, preserves_flags));
+}
+unsafe fn in8(p: u16) -> u8 {
+    let v;
+    asm!("in al, dx", in("dx") p, out("al") v, options(nomem, nostack, preserves_flags));
+    v
+}
+unsafe fn out16(p: u16, v: u16) {
+    asm!("out dx, ax", in("dx") p, in("ax") v, options(nomem, nostack, preserves_flags));
+}
+unsafe fn in16(p: u16) -> u16 {
+    let v;
+    asm!("in ax, dx", in("dx") p, out("ax") v, options(nomem, nostack, preserves_flags));
+    v
+}
+unsafe fn pci(offset: u32) -> u32 {
+    let value;
+    asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") 0x80000900u32 | offset,
+        options(nomem, nostack, preserves_flags));
+    asm!("in eax, dx", in("dx") 0xcfcu16, out("eax") value,
+        options(nomem, nostack, preserves_flags));
+    value
+}
+
+unsafe fn delay() {
+    for _ in 0..4 {
+        let _ = in8(ALT);
+    }
+}
+
+unsafe fn wait(data: bool) -> Result<(), Failure> {
+    for _ in 0..1_000_000 {
+        let s = in8(ALT);
+        if s == 0xff || s == 0 {
+            return Err(Failure::Device);
+        }
+        if s & BUSY == 0 {
+            if s & ERROR != 0 {
+                return Err(Failure::Device);
+            }
+            if (s & DRQ != 0) == data {
+                return Ok(());
+            }
+        }
+        core::hint::spin_loop();
+    }
+    Err(Failure::Timeout)
+}
+
+fn identify_ok(words: &[u16; 256]) -> bool {
+    let mut serial = [0; 20];
+    for (pair, word) in serial.chunks_exact_mut(2).zip(&words[10..20]) {
+        pair.copy_from_slice(&word.to_be_bytes());
+    }
+    let capacity = u32::from(words[60]) | (u32::from(words[61]) << 16);
+    // Only a 2 MiB fixture with the assigned serial and LBA/flush support.
+    // Reject explicitly advertised non-512-byte logical sectors.
+    let long_sector = words[106] & 0xc000 == 0x4000 && words[106] & 0x1000 != 0;
+    &serial == SERIAL
+        && capacity == 4096
+        && words[49] & (1 << 9) != 0
+        && words[83] & (1 << 12) != 0
+        && !long_sector
+}
+
+struct Disk;
+
+impl Disk {
+    unsafe fn bind() -> Result<Self, Failure> {
+        // The harness explicitly uses machine pc, with PIIX3 IDE at 00:01.1.
+        // Refuse native-mode controllers, disabled I/O and other hardware.
+        if pci(0) != 0x7010_8086 || pci(4) & 1 == 0 || pci(8) & 0xffff_0400 != 0x0101_0000 {
+            return Err(Failure::Unsupported);
+        }
+        out8(ALT, 2); // nIEN: polled secondary channel
+        out8(BASE + 6, 0xa0); // secondary master ONLY
+        delay();
+        wait(false)?;
+        for reg in 2..=5 {
+            out8(BASE + reg, 0);
+        }
+        out8(BASE + 7, 0xec); // IDENTIFY DEVICE
+        delay();
+        wait(true)?;
+        let mut words = [0u16; 256];
+        for word in &mut words {
+            *word = in16(BASE);
+        }
+        delay();
+        wait(false)?;
+        if !identify_ok(&words) {
+            return Err(Failure::WrongDevice);
+        }
+        Ok(Self)
+    }
+
+    unsafe fn select(&self, slot: usize) -> Result<(), Failure> {
+        if slot >= 2 {
+            return Err(Failure::Unsupported);
+        }
+        wait(false)?;
+        out8(BASE + 6, 0xe0);
+        delay();
+        wait(false)?;
+        out8(BASE + 2, 1);
+        out8(BASE + 3, slot as u8);
+        out8(BASE + 4, 0);
+        out8(BASE + 5, 0);
+        Ok(())
+    }
+
+    unsafe fn read(&self, slot: usize) -> Result<Slot, Failure> {
+        self.select(slot)?;
+        out8(BASE + 7, 0x20);
+        delay();
+        wait(true)?;
+        let mut bytes = [0; SLOT_SIZE];
+        for chunk in bytes.chunks_exact_mut(2) {
+            chunk.copy_from_slice(&in16(BASE).to_le_bytes());
+        }
+        delay();
+        wait(false)?;
+        Ok(bytes)
+    }
+
+    unsafe fn write(&self, plan: &sorveth_note::Write) -> Result<(), Failure> {
+        self.select(plan.index)?;
+        out8(BASE + 7, 0x30);
+        delay();
+        wait(true)?;
+        for chunk in plan.bytes.chunks_exact(2) {
+            out16(BASE, u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        delay();
+        wait(false)?;
+        out8(BASE + 7, 0xe7); // flush before any success marker
+        delay();
+        wait(false)?;
+        if self.read(plan.index)? != plan.bytes {
+            return Err(Failure::Record);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn check() -> Result<(), Failure> {
+    let disk = Disk::bind()?;
+    let slots = [disk.read(0)?, disk.read(1)?];
+    match sorveth_note::open(&slots).map_err(|_| Failure::Record)? {
+        None => {
+            crate::serial::write_line("SORVETH NOTE DISK: blank");
+            let plan = sorveth_note::plan_save(&slots, TEXT).map_err(|_| Failure::Record)?;
+            disk.write(&plan)?;
+            let reread = [disk.read(0)?, disk.read(1)?];
+            if sorveth_note::open(&reread).map_err(|_| Failure::Record)?
+                != Some(sorveth_note::Revision {
+                    generation: 1,
+                    text: TEXT,
+                })
+            {
+                return Err(Failure::Record);
+            }
+            crate::serial::write_line("SORVETH NOTE DISK: write flushed and reread");
+        }
+        Some(r) if r.generation == 1 && r.text == TEXT => {
+            crate::serial::write_line("SORVETH NOTE DISK: previous record recovered");
+        }
+        Some(_) => return Err(Failure::Record),
+    }
+    Ok(())
+}
+
+pub(crate) fn probe() -> ! {
+    let code = match unsafe { check() } {
+        Ok(()) => 0x10u8,
+        Err(Failure::WrongDevice) => {
+            crate::serial::write_line("SORVETH NOTE DISK: refused wrong device");
+            0x11
+        }
+        Err(error) => {
+            crate::serial::write_line(match error {
+                Failure::Unsupported => "SORVETH NOTE DISK: unsupported controller",
+                Failure::Timeout => "SORVETH NOTE DISK: timeout",
+                Failure::Device => "SORVETH NOTE DISK: device failure",
+                _ => "SORVETH NOTE DISK: record failure",
+            });
+            0x12
+        }
+    };
+    // Test-only exit, after the write flush and independent reread.
+    unsafe { out8(0xf4, code) };
+    crate::halt_forever()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_fixture_identity_and_geometry_are_accepted() {
+        let mut words = [0u16; 256];
+        for (word, bytes) in words[10..20].iter_mut().zip(SERIAL.chunks_exact(2)) {
+            *word = u16::from_be_bytes([bytes[0], bytes[1]]);
+        }
+        words[49] = 1 << 9;
+        words[60] = 4096;
+        words[83] = 1 << 12;
+        assert!(identify_ok(&words));
+        for (index, value) in [
+            (10, 0),
+            (49, 0),
+            (60, 4095),
+            (61, 1),
+            (83, 0),
+            (106, 0x5000),
+        ] {
+            let mut other = words;
+            other[index] = value;
+            assert!(!identify_ok(&other));
+        }
+    }
+}

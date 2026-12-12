@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 qemu-space = ["qemu-user"]
+qemu-note-disk = ["dep:sorveth-note"]
 qemu-smoke = []
 qemu-fault = []
 qemu-independent-root = []
@@ -26,3 +27,4 @@ sorveth-ipc = { path = "../sorveth-ipc" }
 sorveth-task = { path = "../sorveth-task" }
 sorveth-exchange = { path = "../sorveth-exchange" }
 sorveth-broker = { path = "../sorveth-broker" }
+sorveth-note = { path = "../sorveth-note", optional = true }
