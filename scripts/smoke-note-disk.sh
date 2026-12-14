@@ -43,21 +43,26 @@ cleanup() {
   exit "$result"
 }
 trap cleanup EXIT
-mkdir -p "$TMP/esp/EFI/BOOT"
-cp target/x86_64-unknown-uefi/release/sorveth-boot.efi "$TMP/esp/EFI/BOOT/BOOTX64.EFI"
+EFI="$PWD/target/x86_64-unknown-uefi/release/sorveth-boot.efi"
 truncate -s 2M "$TMP/data.img"
 truncate -s 2M "$TMP/blank.img"
 truncate -s 2M "$TMP/wrong.img"
 
 boot() {
   local name=$1 disk=$2 serial=$3 expected=$4
-  cp "$VARS" "$TMP/vars.fd"
+  # ide-hd requires a writable block node. The writable boot volume is
+  # disposable and recreated per process; no boot state carries into the
+  # next test. Never apply a global snapshot to the persistent data disk.
+  local esp="$TMP/esp-$name"
+  mkdir -p "$esp/EFI/BOOT"
+  cp "$EFI" "$esp/EFI/BOOT/BOOTX64.EFI"
+  cp "$VARS" "$TMP/vars-$name.fd"
   local result=0
   timeout --signal=TERM --kill-after=5s 90s qemu-system-x86_64 \
     -machine pc -nodefaults -m 512M -no-reboot -display none -vga std -net none \
     -drive "if=pflash,format=raw,readonly=on,file=$CODE" \
-    -drive "if=pflash,format=raw,file=$TMP/vars.fd" \
-    -drive "if=none,id=esp,format=raw,readonly=on,file=fat:$TMP/esp" \
+    -drive "if=pflash,format=raw,file=$TMP/vars-$name.fd" \
+    -drive "if=none,id=esp,format=raw,file=fat:rw:$esp" \
     -device ide-hd,bus=ide.0,unit=0,drive=esp,bootindex=1 \
     -drive "if=none,id=notes,format=raw,file=$disk" \
     -device "ide-hd,bus=ide.1,unit=0,drive=notes,serial=$serial" \
@@ -65,6 +70,7 @@ boot() {
     -serial "file:$TMP/note-$name.log" -monitor none \
     >"$TMP/note-$name-qemu.log" 2>&1 || result=$?
   test "$result" = "$expected"
+  cmp "$EFI" "$esp/EFI/BOOT/BOOTX64.EFI"
   sed -i "s/\r$//" "$TMP/note-$name.log"
 }
 boot first "$TMP/data.img" SVNOTE-VM-DATA-ONLY 33
