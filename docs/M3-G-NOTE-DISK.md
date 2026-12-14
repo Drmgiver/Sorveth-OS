@@ -10,9 +10,12 @@ wrong identity is rejected before any data command. Device polling is bounded.
 The smoke test starts four independent QEMU processes with fresh firmware
 variables. It requires blank → guest record write and flush/reread, exact
 recovery on the same disk without another write, blank on a distinct disk,
-and rejection of a wrong-identity disk without changing it. The EFI medium
-is distinct and read-only. Probe completion uses QEMU's test exit device after
-the flush, not an implemented OS shutdown feature.
+and rejection of a wrong-identity disk without changing it. Each EFI medium
+is a separate disposable writable boot volume staged fresh for its process.
+Its executable is compared to the build after exit. Only the intended data
+image crosses a reboot; the firmware code stays read-only. Probe completion
+uses QEMU's test exit device after the flush, not an implemented OS shutdown
+feature.
 
 This tests a privileged fixed record, not user input, a storage capability,
 a native document editor, or a production filesystem. Do not use this build
