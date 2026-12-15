@@ -13,8 +13,13 @@ mod interrupts;
 #[cfg(any(feature = "qemu-isolate-a", feature = "qemu-isolate-b"))]
 mod isolation;
 mod monitor;
-#[cfg(all(target_arch = "x86_64", feature = "qemu-note-disk"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-note-disk", feature = "qemu-note-editor")
+))]
 mod note_disk;
+#[cfg(feature = "qemu-note-editor")]
+mod note_editor;
 #[cfg(any(feature = "qemu-native-fixture", feature = "qemu-space"))]
 mod process_image;
 mod process_roots;

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Actual Space editor keyboard input, screenshot pixels and fresh boot."""
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import sys
+import time
+
+spec=importlib.util.spec_from_file_location("space_test",Path(__file__).with_name("test-space.py"))
+space=importlib.util.module_from_spec(spec);spec.loader.exec_module(space)
+EXPECTED="NOTE 27"
+GLYPHS={
+    "N":[17,25,21,19,17,17,17],"O":[14,17,17,17,17,17,14],
+    "T":[31,4,4,4,4,4,4],"E":[31,16,16,30,16,16,31],
+    " ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],
+}
+def check_text(path,expected):
+    w,h,data=space.read_ppm(path)
+    x,y=w//4+34,h//8+24+57
+    for i,ch in enumerate(expected.ljust(18)):
+        for row,mask in enumerate(GLYPHS[ch]):
+            for col in range(6):
+                color=0xeaf3fc if col<5 and mask & (1<<(4-col)) else 0x121e2f
+                for dy in range(2):
+                    for dx in range(2):
+                        at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
+                        assert int.from_bytes(data[at:at+3],"big")==color,(i,ch,row,col)
+def main(folder,mode):
+    log=folder/"serial.log";sock=folder/"qmp.sock"
+    space.until(sock.exists)
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+        conn.settimeout(8);conn.connect(str(sock))
+        with conn.makefile("rwb") as wire:
+            assert "QMP" in json.loads(wire.readline())
+            def cmd(name,args=None):
+                request={"execute":name}
+                if args is not None:request["arguments"]=args
+                wire.write(json.dumps(request).encode()+b"\n");wire.flush()
+                while True:
+                    result=json.loads(wire.readline())
+                    if "error" in result:raise RuntimeError(result["error"])
+                    if "return" in result:return result["return"]
+            def wait(mark,offset=0):
+                space.until(lambda:log.exists() and mark in log.read_text(errors="replace")[offset:],60)
+            def key(name,mark=None):
+                offset=len(log.read_text(errors="replace"))
+                cmd("human-monitor-command",{"command-line":f"sendkey {name} 100"})
+                if mark:wait(mark,offset)
+                time.sleep(.20)
+            def capture(name,text):
+                path=folder/(name+".ppm")
+                cmd("screendump",{"filename":str(path)})
+                check_text(path,text)
+                space.save_png(path,folder/(name+".png"))
+            cmd("qmp_capabilities")
+            wait("SORVETH SPACE PROBE: ready")
+            if mode=="wrong":
+                key("n","SORVETH NOTE EDITOR: storage refused")
+            else:
+                restored=mode=="restart"
+                key("n","SORVETH NOTE EDITOR: recovered" if restored else "SORVETH NOTE EDITOR: blank")
+                capture("opened",EXPECTED if restored else "")
+                if mode=="first":
+                    for ch in EXPECTED:key("spc" if ch==" " else ch.lower())
+                    capture("typed",EXPECTED)
+                    key("esc","SORVETH SPACE PROBE: studio notes")
+                    capture("dirty-close-refused",EXPECTED)
+                    key("f2","SORVETH NOTE EDITOR: saved and verified")
+                    capture("saved",EXPECTED)
+                    key("esc","SORVETH SPACE PROBE: studio resources")
+                    key("n","SORVETH NOTE EDITOR: recovered")
+                    capture("reopened",EXPECTED)
+                key("esc","SORVETH SPACE PROBE: studio resources")
+            # Explicitly close the saved editor and exit QEMU gracefully after
+            # the guest's verified flush; not a full native shutdown service.
+            cmd("quit")
+
+if __name__=="__main__":main(Path(sys.argv[1]),sys.argv[2])

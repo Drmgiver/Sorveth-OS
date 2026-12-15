@@ -15,6 +15,16 @@ enum Action {
     AdvanceBoard,
     CloseFocused,
     OpenBoard,
+    #[cfg(feature = "qemu-note-editor")]
+    OpenNote,
+    #[cfg(feature = "qemu-note-editor")]
+    NoteChar(u8),
+    #[cfg(feature = "qemu-note-editor")]
+    NoteBackspace,
+    #[cfg(feature = "qemu-note-editor")]
+    NoteSave,
+    #[cfg(feature = "qemu-note-editor")]
+    NoteReload,
 }
 
 trait Surface {
@@ -58,6 +68,10 @@ struct Scene {
     pressed: bool,
     drag: Option<(usize, u32, u32)>,
     board: Option<ClientFrame>,
+    #[cfg(feature = "qemu-note-editor")]
+    note: Option<crate::note_editor::Document>,
+    #[cfg(feature = "qemu-note-editor")]
+    note_status: &'static str,
 }
 
 impl Default for Scene {
@@ -71,6 +85,10 @@ impl Default for Scene {
             pressed: false,
             drag: None,
             board: None,
+            #[cfg(feature = "qemu-note-editor")]
+            note: None,
+            #[cfg(feature = "qemu-note-editor")]
+            note_status: "",
         }
     }
 }
@@ -88,6 +106,11 @@ impl Scene {
     fn show_board(&mut self, frame: ClientFrame) {
         debug_assert_eq!(self.active, 0);
         self.board = Some(frame);
+        #[cfg(feature = "qemu-note-editor")]
+        {
+            self.note = None;
+            self.note_status = "";
+        }
         self.opened[0] |= 1;
         self.focus[0] = 0;
     }
@@ -96,6 +119,15 @@ impl Scene {
         let Some(id) = self.focused() else {
             return;
         };
+        #[cfg(feature = "qemu-note-editor")]
+        if self.active == 0 && id == 0 {
+            if self.note.as_ref().is_some_and(|doc| doc.dirty()) {
+                self.note_status = "SAVE OR F3 DISCARD";
+                return;
+            }
+            self.note = None;
+            self.note_status = "";
+        }
         self.opened[self.active] &= !(1 << id);
         self.positions[self.active][id] = None;
         self.focus[self.active] = id ^ 1;
@@ -119,7 +151,31 @@ impl Scene {
             }
             Action::CloseFocused => self.close_focused(),
             Action::AdvanceBoard | Action::OpenBoard => {}
+            #[cfg(feature = "qemu-note-editor")]
+            Action::OpenNote
+            | Action::NoteChar(_)
+            | Action::NoteBackspace
+            | Action::NoteSave
+            | Action::NoteReload => {}
         }
+    }
+
+    #[cfg(feature = "qemu-note-editor")]
+    fn note_focused(&self) -> bool {
+        self.active == 0 && self.focused() == Some(0) && self.note.is_some()
+    }
+
+    #[cfg(feature = "qemu-note-editor")]
+    fn show_note(&mut self, note: crate::note_editor::Document) {
+        self.board = None;
+        self.note_status = if note.generation() == 0 {
+            "NEW NOTE"
+        } else {
+            "LOADED FROM DISK"
+        };
+        self.note = Some(note);
+        self.opened[0] |= 1;
+        self.focus[0] = 0;
     }
 
     fn board_selection(&self) -> Option<u8> {
@@ -188,8 +244,27 @@ impl Scene {
             surface.text(18, row + 10, title, 2, if active { INK } else { TEXT });
         }
         surface.text(16, height - 78, "TAB FOCUS", 1, TEXT);
+        #[cfg(feature = "qemu-note-editor")]
+        if self.note_focused() {
+            surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
+            surface.text(16, height - 62, "F4 SPACE", 1, TEXT);
+            surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
+        } else {
+            surface.text(16, height - 62, "SPACE SWITCH", 1, TEXT);
+            if self.active == 0 {
+                surface.text(16, height - 94, "N NOTE", 1, FOCUSED);
+                if self.note_status == "STORAGE REFUSED" {
+                    surface.text(16, height - 110, "STORAGE REFUSED", 1, TEXT);
+                }
+            }
+        }
+        #[cfg(not(feature = "qemu-note-editor"))]
         surface.text(16, height - 62, "SPACE SWITCH", 1, TEXT);
-        if self.active == 0 {
+        #[cfg(feature = "qemu-note-editor")]
+        let show_board_shortcut = !self.note_focused();
+        #[cfg(not(feature = "qemu-note-editor"))]
+        let show_board_shortcut = true;
+        if self.active == 0 && show_board_shortcut {
             surface.text(16, height - 46, "B STUDY BOARD", 1, TEXT);
         }
         if self.focused().is_some() {
@@ -223,6 +298,26 @@ impl Scene {
                 2,
                 if id == focused { INK } else { TEXT },
             );
+            #[cfg(feature = "qemu-note-editor")]
+            if let (0, 0, Some(note)) = (self.active, id, &self.note) {
+                surface.text(x + 14, y + 36, "LOCAL NOTE", 2, FOCUSED);
+                for (line, bytes) in note.text().as_bytes().chunks(18).enumerate() {
+                    if let Ok(text) = core::str::from_utf8(bytes) {
+                        surface.text(x + 14, y + 57 + line as u32 * 16, text, 2, TEXT);
+                    }
+                }
+                let status = if note.dirty()
+                    && self.note_status != "SAVE FAILED"
+                    && self.note_status != "SAVE OR F3 DISCARD"
+                    && self.note_status != "NOTE FULL"
+                {
+                    "UNSAVED"
+                } else {
+                    self.note_status
+                };
+                surface.text(x + 14, y + height / 2 - 16, status, 1, FOCUSED);
+                continue;
+            }
             if let (0, 0, Some(board)) = (self.active, id, &self.board) {
                 surface.text(x + 14, y + 57, "LOCAL STUDIES", 2, TEXT);
                 board.draw(x + 14, y + 85, surface);
@@ -284,6 +379,8 @@ struct Keyboard {
     released: bool,
     translated: bool,
     close_held: bool,
+    #[cfg(feature = "qemu-note-editor")]
+    editing: bool,
 }
 
 impl Keyboard {
@@ -316,11 +413,24 @@ impl Keyboard {
             return (!core::mem::replace(&mut self.close_held, true))
                 .then_some(Action::CloseFocused);
         }
+        #[cfg(feature = "qemu-note-editor")]
+        if self.editing {
+            return match (self.translated, byte) {
+                (true, 0x0f) | (false, 0x0d) => Some(Action::FocusNext),
+                (true, 0x0e) | (false, 0x66) => Some(Action::NoteBackspace),
+                (true, 0x3c) | (false, 0x06) => Some(Action::NoteSave),
+                (true, 0x3d) | (false, 0x04) => Some(Action::NoteReload),
+                (true, 0x3e) | (false, 0x0c) => Some(Action::SwitchSpace),
+                _ => crate::note_editor::character(self.translated, byte).map(Action::NoteChar),
+            };
+        }
         match (self.translated, byte) {
             (true, 0x0f) | (false, 0x0d) => Some(Action::FocusNext),
             (true, 0x39) | (false, 0x29) => Some(Action::SwitchSpace),
             (true, 0x1c) | (false, 0x5a) => Some(Action::AdvanceBoard),
             (true, 0x30) | (false, 0x32) => Some(Action::OpenBoard),
+            #[cfg(feature = "qemu-note-editor")]
+            (true, 0x31) | (false, 0x31) => Some(Action::OpenNote),
             _ => None,
         }
     }
@@ -461,7 +571,94 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
             }
             continue;
         }
+        #[cfg(feature = "qemu-note-editor")]
+        {
+            keyboard.editing = scene.note_focused();
+        }
         if let Some(action) = keyboard.feed(byte) {
+            #[cfg(feature = "qemu-note-editor")]
+            {
+                let mut handled = true;
+                match action {
+                    Action::OpenNote if scene.active == 0 => {
+                        if scene.note.is_some() {
+                            scene.focus[0] = 0;
+                        } else {
+                            match crate::note_disk::open_document() {
+                                Ok(doc) => {
+                                    let restored = doc.generation() != 0;
+                                    scene.show_note(doc);
+                                    crate::serial::write_line(if restored {
+                                        "SORVETH NOTE EDITOR: recovered"
+                                    } else {
+                                        "SORVETH NOTE EDITOR: blank"
+                                    });
+                                }
+                                Err(()) => {
+                                    scene.note_status = "STORAGE REFUSED";
+                                    crate::serial::write_line(
+                                        "SORVETH NOTE EDITOR: storage refused",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Action::OpenNote => {}
+                    Action::NoteChar(ch) if scene.note_focused() => {
+                        let doc = scene.note.as_mut().unwrap();
+                        scene.note_status = if doc.append(ch) {
+                            "UNSAVED"
+                        } else {
+                            "NOTE FULL"
+                        };
+                    }
+                    Action::NoteBackspace if scene.note_focused() => {
+                        scene.note.as_mut().unwrap().backspace();
+                        scene.note_status = "";
+                    }
+                    Action::NoteSave if scene.note_focused() => {
+                        let doc = scene.note.as_mut().unwrap();
+                        if doc.dirty() || doc.generation() == 0 {
+                            match crate::note_disk::save_document(doc) {
+                                Ok(generation) if doc.saved(generation) => {
+                                    scene.note_status = "SAVED TO DISK";
+                                    crate::serial::write_line(
+                                        "SORVETH NOTE EDITOR: saved and verified",
+                                    );
+                                }
+                                _ => {
+                                    scene.note_status = "SAVE FAILED";
+                                    crate::serial::write_line("SORVETH NOTE EDITOR: save refused");
+                                }
+                            }
+                        }
+                    }
+                    Action::NoteReload if scene.note_focused() => {
+                        match crate::note_disk::open_document() {
+                            Ok(doc) => scene.show_note(doc),
+                            Err(()) => scene.note_status = "SAVE FAILED",
+                        }
+                    }
+                    Action::OpenBoard if scene.active == 0 && scene.note.is_some() => {
+                        if scene.note.as_ref().is_some_and(|doc| doc.dirty()) {
+                            scene.focus[0] = 0;
+                            scene.note_status = "SAVE OR F3 DISCARD";
+                        } else {
+                            let Some(frame) =
+                                (unsafe { crate::process_roots::run_space_board(None) })
+                            else {
+                                crate::halt_forever();
+                            };
+                            scene.show_board(frame);
+                        }
+                    }
+                    _ => handled = false,
+                }
+                if handled {
+                    scene.draw(fb.width, fb.height, &mut surface);
+                    continue;
+                }
+            }
             if action == Action::AdvanceBoard {
                 let Some(previous) = scene.board_selection() else {
                     crate::serial::write_line("SORVETH SPACE PROBE: Board input not focused");
@@ -643,6 +840,34 @@ mod tests {
         scene.apply(Action::FocusNext);
         assert_eq!(scene.board_selection(), Some(2));
     }
+    #[cfg(feature = "qemu-note-editor")]
+    #[test]
+    fn note_input_is_separate_from_board_and_saved_close_is_explicit() {
+        let mut scene = Scene::default();
+        scene.show_note(crate::note_editor::Document::from_revision(None).unwrap());
+        assert!(scene.note_focused());
+        assert!(scene.board_selection().is_none());
+        let mut keyboard = Keyboard {
+            translated: true,
+            editing: true,
+            ..Keyboard::default()
+        };
+        assert_eq!(keyboard.feed(0x30), Some(Action::NoteChar(b'B')));
+        assert_eq!(keyboard.feed(0xb0), None);
+        assert_eq!(keyboard.feed(0x39), Some(Action::NoteChar(b' ')));
+        assert_eq!(keyboard.feed(0x3c), Some(Action::NoteSave));
+        assert_eq!(keyboard.feed(0x3e), Some(Action::SwitchSpace));
+        let doc = scene.note.as_mut().unwrap();
+        doc.append(b'X');
+        scene.close_focused();
+        assert!(scene.note_focused());
+        assert_eq!(scene.note.as_ref().unwrap().text(), "X");
+        assert!(scene.note.as_mut().unwrap().saved(1));
+        scene.close_focused();
+        assert!(scene.note.is_none());
+        assert_eq!(scene.focused(), Some(1));
+    }
+
     #[test]
     fn ps2_packets_decode_signed_axes_and_keep_button_on_overflow() {
         let mut mouse = Mouse::default();

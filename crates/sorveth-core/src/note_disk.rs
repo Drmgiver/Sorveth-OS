@@ -1,11 +1,12 @@
-//! Disposable PC/PIIX QEMU storage probe only. Never enabled on a normal
-//! kernel. No arbitrary LBA access, no firmware calls, no app permission.
+//! Disposable PC/PIIX QEMU storage fixture only. Never enabled on a normal
+//! kernel. No arbitrary LBA access or firmware calls; no stable app ABI.
 use core::arch::asm;
 use sorveth_note::{Slot, SLOT_SIZE};
 
 const BASE: u16 = 0x170;
 const ALT: u16 = 0x376;
 const SERIAL: &[u8; 20] = b"SVNOTE-VM-DATA-ONLY ";
+#[cfg(feature = "qemu-note-disk")]
 const TEXT: &str = "Sorveth native disk probe";
 const BUSY: u8 = 0x80;
 const DRQ: u8 = 8;
@@ -166,6 +167,7 @@ impl Disk {
     }
 }
 
+#[cfg(feature = "qemu-note-disk")]
 unsafe fn check() -> Result<(), Failure> {
     let disk = Disk::bind()?;
     let slots = [disk.read(0)?, disk.read(1)?];
@@ -193,6 +195,7 @@ unsafe fn check() -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(feature = "qemu-note-disk")]
 pub(crate) fn probe() -> ! {
     let code = match unsafe { check() } {
         Ok(()) => 0x10u8,
@@ -213,6 +216,42 @@ pub(crate) fn probe() -> ! {
     // Test-only exit, after the write flush and independent reread.
     unsafe { out8(0xf4, code) };
     crate::halt_forever()
+}
+
+/// Read exactly the two guarded slots into a bounded editor document.
+#[cfg(feature = "qemu-note-editor")]
+pub(crate) fn open_document() -> Result<crate::note_editor::Document, ()> {
+    let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
+    let slots = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
+    let revision = sorveth_note::open(&slots).map_err(|_| ())?;
+    crate::note_editor::Document::from_revision(revision)
+}
+
+/// Serialize the single editor's save on the guarded disk. Refuse an
+/// unexpected on-disk generation, then flush and reread the exact new record.
+#[cfg(feature = "qemu-note-editor")]
+pub(crate) fn save_document(doc: &crate::note_editor::Document) -> Result<u32, ()> {
+    let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
+    let slots = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
+    let generation = sorveth_note::open(&slots)
+        .map_err(|_| ())?
+        .map_or(0, |r| r.generation);
+    if generation != doc.generation() {
+        return Err(());
+    }
+    let plan = sorveth_note::plan_save(&slots, doc.text()).map_err(|_| ())?;
+    unsafe { disk.write(&plan) }.map_err(|_| ())?;
+    let reread = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
+    let expected = generation.checked_add(1).ok_or(())?;
+    if sorveth_note::open(&reread).map_err(|_| ())?
+        != Some(sorveth_note::Revision {
+            generation: expected,
+            text: doc.text(),
+        })
+    {
+        return Err(());
+    }
+    Ok(expected)
 }
 
 #[cfg(test)]

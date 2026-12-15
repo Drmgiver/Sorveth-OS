@@ -16,6 +16,8 @@ jobs:
         run: cargo test -p sorveth-abi -p sorveth-cap -p sorveth-memory -p sorveth-frames -p sorveth-paging -p sorveth-ipc -p sorveth-task -p sorveth-exchange -p sorveth-broker -p sorveth-core -p sorveth-note
       - name: Note fixture device identity test
         run: cargo test -p sorveth-core --features qemu-note-disk note_disk::tests
+      - name: Native note editor host tests
+        run: cargo test -p sorveth-core --features qemu-note-editor
       - name: Build and preflight independent native ELF fixture
         run: bash scripts/check-native-app-fixture.sh
       - name: Package independently linked app fixture
@@ -73,6 +75,10 @@ jobs:
         env:
           SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
         run: bash scripts/smoke-note-disk.sh
+      - name: Native note editor save and fresh boot
+        env:
+          SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
+        run: bash scripts/smoke-note-editor.sh
       - name: Preserve boot diagnostics (including failures)
         if: always()
         uses: actions/upload-artifact@v4
