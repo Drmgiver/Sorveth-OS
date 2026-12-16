@@ -4,6 +4,7 @@ fn main() {
     for (feature, name) in [
         ("CARGO_FEATURE_QEMU_NATIVE_FIXTURE", "fixture"),
         ("CARGO_FEATURE_QEMU_SPACE", "space-board"),
+        ("CARGO_FEATURE_QEMU_NOTE_EDITOR", "space-note"),
     ] {
         println!("cargo:rerun-if-env-changed={feature}");
         if std::env::var_os(feature).is_none() {

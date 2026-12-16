@@ -310,6 +310,7 @@ impl Scene {
                     && self.note_status != "SAVE FAILED"
                     && self.note_status != "SAVE OR F3 DISCARD"
                     && self.note_status != "NOTE FULL"
+                    && self.note_status != "EDIT REFUSED"
                 {
                     "UNSAVED"
                 } else {
@@ -606,15 +607,49 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                     Action::OpenNote => {}
                     Action::NoteChar(ch) if scene.note_focused() => {
                         let doc = scene.note.as_mut().unwrap();
-                        scene.note_status = if doc.append(ch) {
-                            "UNSAVED"
-                        } else {
-                            "NOTE FULL"
+                        use crate::note_editor::{EditResult, Event};
+                        let event = Event::Append(ch);
+                        let Some(frame) =
+                            (unsafe { crate::process_roots::run_space_note(&doc.mailbox(event)) })
+                        else {
+                            crate::serial::write_line(
+                                "FATAL: linked Notes event did not finish cleanly",
+                            );
+                            crate::halt_forever();
+                        };
+                        scene.note_status = match doc.accept(event, &frame) {
+                            Ok(EditResult::Changed) => {
+                                crate::serial::write_line(
+                                    "SORVETH NOTE CLIENT: linked edit accepted",
+                                );
+                                "UNSAVED"
+                            }
+                            Ok(EditResult::Full) => "NOTE FULL",
+                            _ => "EDIT REFUSED",
                         };
                     }
                     Action::NoteBackspace if scene.note_focused() => {
-                        scene.note.as_mut().unwrap().backspace();
-                        scene.note_status = "";
+                        let doc = scene.note.as_mut().unwrap();
+                        use crate::note_editor::{EditResult, Event};
+                        let event = Event::Backspace;
+                        let Some(frame) =
+                            (unsafe { crate::process_roots::run_space_note(&doc.mailbox(event)) })
+                        else {
+                            crate::serial::write_line(
+                                "FATAL: linked Notes event did not finish cleanly",
+                            );
+                            crate::halt_forever();
+                        };
+                        scene.note_status = match doc.accept(event, &frame) {
+                            Ok(EditResult::Changed) => {
+                                crate::serial::write_line(
+                                    "SORVETH NOTE CLIENT: linked edit accepted",
+                                );
+                                ""
+                            }
+                            Ok(EditResult::Unchanged) => "",
+                            _ => "EDIT REFUSED",
+                        };
                     }
                     Action::NoteSave if scene.note_focused() => {
                         let doc = scene.note.as_mut().unwrap();
@@ -858,7 +893,10 @@ mod tests {
         assert_eq!(keyboard.feed(0x3c), Some(Action::NoteSave));
         assert_eq!(keyboard.feed(0x3e), Some(Action::SwitchSpace));
         let doc = scene.note.as_mut().unwrap();
-        doc.append(b'X');
+        let mut frame = [0; crate::note_editor::FRAME_SIZE];
+        frame[..5].copy_from_slice(&[1, 1, 1, 0, b'X']);
+        doc.accept(crate::note_editor::Event::Append(b'X'), &frame)
+            .unwrap();
         scene.close_focused();
         assert!(scene.note_focused());
         assert_eq!(scene.note.as_ref().unwrap().text(), "X");

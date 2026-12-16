@@ -13,7 +13,7 @@ EXPECTED="NOTE 27"
 GLYPHS={
     "N":[17,25,21,19,17,17,17],"O":[14,17,17,17,17,17,14],
     "T":[31,4,4,4,4,4,4],"E":[31,16,16,30,16,16,31],
-    " ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],
+    "X":[17,17,10,4,10,17,17]," ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],
 }
 def check_text(path,expected):
     w,h,data=space.read_ppm(path)
@@ -62,8 +62,14 @@ def main(folder,mode):
                 key("n","SORVETH NOTE EDITOR: recovered" if restored else "SORVETH NOTE EDITOR: blank")
                 capture("opened",EXPECTED if restored else "")
                 if mode=="first":
-                    for ch in EXPECTED:key("spc" if ch==" " else ch.lower())
+                    mark="SORVETH NOTE CLIENT: linked edit accepted"
+                    for ch in "NOTE 2X":key("spc" if ch==" " else ch.lower(),mark)
+                    capture("before-backspace","NOTE 2X")
+                    key("backspace",mark)
+                    capture("after-backspace","NOTE 2")
+                    key("7",mark)
                     capture("typed",EXPECTED)
+                    assert log.read_text(errors="replace").count(mark)==9
                     key("esc","SORVETH SPACE PROBE: studio notes")
                     capture("dirty-close-refused",EXPECTED)
                     key("f2","SORVETH NOTE EDITOR: saved and verified")

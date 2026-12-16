@@ -3818,10 +3818,13 @@ mod tests {
     target_arch = "x86_64",
     any(feature = "qemu-native-fixture", feature = "qemu-space")
 ))]
-unsafe fn run_linked_image(bytes: &[u8], input: Option<[u8; 4]>) -> Option<([u8; 133], u64)> {
+unsafe fn run_linked_image(
+    bytes: &[u8],
+    input: Option<(&[u8], usize)>,
+) -> Option<([u8; 133], u64)> {
     use crate::process_image::{materialize_segment, parse_with_load_bias};
 
-    fn verify(bytes: &[u8], input: Option<[u8; 4]>) -> Option<([u8; 133], u64)> {
+    fn verify(bytes: &[u8], input: Option<(&[u8], usize)>) -> Option<([u8; 133], u64)> {
         let pool = &crate::FRAME_POOL;
         let pages = pool.status().ok()?.available_pages;
         let claims = pool.claim_count().ok()?;
@@ -3858,15 +3861,19 @@ unsafe fn run_linked_image(bytes: &[u8], input: Option<[u8; 4]>) -> Option<([u8;
             data_bytes.get_mut(..data.memory_size as usize)?,
         )
         .ok()?;
-        // Space has a four-byte mailbox and four tallies before the
-        // fixed frame and returned view byte. The legacy fixture keeps
-        // its original four-byte input followed by its result.
-        let output_offset = if let Some(input) = input {
-            if data.file_size != 8 || data.memory_size != 8 + 133 {
+        // The trusted caller supplies the exact mailbox layout for this
+        // independently linked, bundled client. No app-selected address,
+        // length, offset, or direct physical window is exposed.
+        let output_offset = if let Some((input, offset)) = input {
+            if input.len() > offset
+                || offset.checked_add(133)? > PAGE as usize
+                || data.file_size != offset as u64
+                || data.memory_size != (offset + 133) as u64
+            {
                 return None;
             }
-            data_bytes[..4].copy_from_slice(&input);
-            8
+            data_bytes.get_mut(..input.len())?.copy_from_slice(input);
+            offset
         } else {
             4
         };
@@ -3979,8 +3986,22 @@ pub(crate) unsafe fn run_space_board(previous: Option<u8>) -> Option<crate::spac
     let (output, _) = unsafe {
         run_linked_image(
             include_bytes!(concat!(env!("OUT_DIR"), "/space-board.elf")),
-            Some(input),
+            Some((&input, 8)),
         )
     }?;
     crate::space::ClientFrame::parse(output[..132].try_into().ok()?, output[132])
+}
+
+/// Dispatch one bounded Notes event to its independently linked CPL3 image.
+/// The kernel owns the mailbox copy and reclaims the root before accepting
+/// the returned draft; the app has no raw storage capability.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
+pub(crate) unsafe fn run_space_note(input: &[u8; 76]) -> Option<[u8; 133]> {
+    let (output, _) = unsafe {
+        run_linked_image(
+            include_bytes!(concat!(env!("OUT_DIR"), "/space-note.elf")),
+            Some((input, 76)),
+        )
+    }?;
+    Some(output)
 }

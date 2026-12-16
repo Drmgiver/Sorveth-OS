@@ -3,6 +3,20 @@
 use sorveth_note::Revision;
 
 pub(crate) const CAPACITY: usize = 72;
+pub(crate) const MAILBOX_SIZE: usize = 4 + CAPACITY;
+pub(crate) const FRAME_SIZE: usize = 133;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Event {
+    Append(u8),
+    Backspace,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EditResult {
+    Changed,
+    Unchanged,
+    Full,
+}
 
 pub(crate) struct Document {
     bytes: [u8; CAPACITY],
@@ -38,22 +52,80 @@ impl Document {
     pub(crate) fn dirty(&self) -> bool {
         self.dirty
     }
-    pub(crate) fn append(&mut self, ch: u8) -> bool {
-        if !supported(ch) || self.len == CAPACITY {
-            return false;
-        }
-        self.bytes[self.len] = ch;
-        self.len += 1;
-        self.dirty = true;
-        true
+    /// The kernel copies a single event and the last accepted draft to the
+    /// isolated client's fixed, versioned mailbox. Generation and authority
+    /// remain kernel-owned; no user-selected pointers are passed.
+    pub(crate) fn mailbox(&self, event: Event) -> [u8; MAILBOX_SIZE] {
+        let (op, ch) = match event {
+            Event::Append(ch) => (1, ch),
+            Event::Backspace => (2, 0),
+        };
+        let mut bytes = [0; MAILBOX_SIZE];
+        bytes[..4].copy_from_slice(&[1, op, ch, self.len as u8]);
+        bytes[4..4 + self.len].copy_from_slice(&self.bytes[..self.len]);
+        bytes
     }
-    pub(crate) fn backspace(&mut self) {
-        if self.len > 0 {
-            self.len -= 1;
-            self.bytes[self.len] = 0;
+
+    /// Validate the entire untrusted returned frame before changing the
+    /// draft. This intentionally tiny contract permits only the exact
+    /// requested edit, not a client-selected generation, storage operation,
+    /// hidden bytes or unrelated changes. Malformed frames are atomic refusals.
+    pub(crate) fn accept(
+        &mut self,
+        event: Event,
+        frame: &[u8; FRAME_SIZE],
+    ) -> Result<EditResult, ()> {
+        let len = usize::from(frame[2]);
+        if frame[0] != 1
+            || frame[3] != 0
+            || len > CAPACITY
+            || !frame[4..4 + len].iter().copied().all(supported)
+            || frame[4 + len..].iter().any(|&b| b != 0)
+        {
+            return Err(());
+        }
+        let text = &frame[4..4 + len];
+        let prior = &self.bytes[..self.len];
+        let result = match event {
+            Event::Append(ch) if !supported(ch) => return Err(()),
+            Event::Append(_) if self.len == CAPACITY => {
+                if frame[1] != 3 || text != prior {
+                    return Err(());
+                }
+                EditResult::Full
+            }
+            Event::Append(ch) => {
+                if frame[1] != 1
+                    || len != self.len + 1
+                    || text[..self.len] != *prior
+                    || text[self.len] != ch
+                {
+                    return Err(());
+                }
+                EditResult::Changed
+            }
+            Event::Backspace if self.len == 0 => {
+                if frame[1] != 2 || len != 0 {
+                    return Err(());
+                }
+                EditResult::Unchanged
+            }
+            Event::Backspace => {
+                if frame[1] != 1 || len + 1 != self.len || text != &prior[..len] {
+                    return Err(());
+                }
+                EditResult::Changed
+            }
+        };
+        if result == EditResult::Changed {
+            self.bytes.fill(0);
+            self.bytes[..len].copy_from_slice(text);
+            self.len = len;
             self.dirty = true;
         }
+        Ok(result)
     }
+
     pub(crate) fn saved(&mut self, generation: u32) -> bool {
         if self.generation.checked_add(1) != Some(generation) {
             return false;
@@ -93,22 +165,53 @@ pub(crate) fn character(translated: bool, byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn result(status: u8, text: &[u8]) -> [u8; FRAME_SIZE] {
+        let mut frame = [0; FRAME_SIZE];
+        frame[..3].copy_from_slice(&[1, status, text.len() as u8]);
+        frame[4..4 + text.len()].copy_from_slice(text);
+        frame
+    }
+
     #[test]
     fn bounded_document_and_save_generation() {
         let mut doc = Document::from_revision(None).unwrap();
         assert!(!doc.dirty());
-        assert!(doc.append(b'A'));
-        assert!(!doc.append(b'a'));
+        assert_eq!(
+            doc.accept(Event::Backspace, &result(2, b"")),
+            Ok(EditResult::Unchanged)
+        );
+        assert!(!doc.dirty());
+        assert_eq!(&doc.mailbox(Event::Append(b'A'))[..4], &[1, 1, b'A', 0]);
+        assert_eq!(
+            doc.accept(Event::Append(b'A'), &result(1, b"A")),
+            Ok(EditResult::Changed)
+        );
+        assert!(doc.accept(Event::Append(b'a'), &result(1, b"Aa")).is_err());
         assert!(!doc.saved(2));
         assert!(doc.dirty());
         assert!(doc.saved(1));
         assert!(!doc.dirty());
-        for _ in 1..CAPACITY {
-            assert!(doc.append(b'0'));
+        let mut text = [b'0'; CAPACITY];
+        text[0] = b'A';
+        for n in 2..=CAPACITY {
+            assert_eq!(
+                doc.accept(Event::Append(b'0'), &result(1, &text[..n])),
+                Ok(EditResult::Changed)
+            );
         }
-        assert!(!doc.append(b'X'));
-        doc.backspace();
-        assert!(doc.append(b'Z'));
+        assert_eq!(
+            doc.accept(Event::Append(b'X'), &result(3, &text)),
+            Ok(EditResult::Full)
+        );
+        assert_eq!(
+            doc.accept(Event::Backspace, &result(1, &text[..CAPACITY - 1])),
+            Ok(EditResult::Changed)
+        );
+        text[CAPACITY - 1] = b'Z';
+        assert_eq!(
+            doc.accept(Event::Append(b'Z'), &result(1, &text)),
+            Ok(EditResult::Changed)
+        );
         assert!(doc.saved(2));
         assert_eq!(doc.text().len(), CAPACITY);
         assert!(Document::from_revision(Some(Revision {
@@ -117,6 +220,41 @@ mod tests {
         }))
         .is_err());
     }
+
+    #[test]
+    fn malformed_client_frames_are_atomic_refusals() {
+        let mut doc = Document::from_revision(Some(Revision {
+            generation: 7,
+            text: "ABC",
+        }))
+        .unwrap();
+        let event = Event::Append(b'D');
+        let valid = result(1, b"ABCD");
+        for (index, value) in [
+            (0, 2),
+            (1, 2),
+            (2, 73),
+            (3, 1),
+            (4, b'X'),
+            (7, b'E'),
+            (8, b'A'),
+            (132, 1),
+        ] {
+            let mut bad = valid;
+            bad[index] = value;
+            assert!(doc.accept(event, &bad).is_err());
+            assert_eq!(doc.text(), "ABC");
+            assert_eq!(doc.generation(), 7);
+            assert!(!doc.dirty());
+        }
+        assert_eq!(doc.accept(event, &valid), Ok(EditResult::Changed));
+        assert_eq!(doc.text(), "ABCD");
+        assert_eq!(doc.generation(), 7);
+        assert!(doc.dirty());
+        assert!(doc.accept(Event::Backspace, &result(1, b"XBC")).is_err());
+        assert_eq!(doc.text(), "ABCD");
+    }
+
     #[test]
     fn both_scan_sets_map_text_and_not_function_keys() {
         for (one, two, ch) in [
