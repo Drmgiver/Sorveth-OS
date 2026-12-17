@@ -4005,3 +4005,37 @@ pub(crate) unsafe fn run_space_note(input: &[u8; 76]) -> Option<[u8; 133]> {
     }?;
     Some(output)
 }
+
+/// Single-use receipt from the private mailbox of the scheduler-selected
+/// bundled Notes process. No caller-supplied task ID or reusable token.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
+pub(crate) struct NoteStoragePermit(crate::note_editor::StorageIntent);
+
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
+impl NoteStoragePermit {
+    pub(crate) fn into_intent(self) -> crate::note_editor::StorageIntent {
+        self.0
+    }
+}
+
+/// Mint a permit only after the scheduled process returned the exact UI
+/// intent and its private root and frames were reclaimed. This is a
+/// synchronous single-document prototype, not a general storage syscall.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
+pub(crate) fn request_note_storage(
+    intent: crate::note_editor::StorageIntent,
+) -> Result<NoteStoragePermit, ()> {
+    let output = unsafe { run_space_note(&intent.mailbox()) }.ok_or_else(|| {
+        crate::serial::write_line("FATAL: linked Notes storage request did not finish cleanly");
+        crate::halt_forever()
+    })?;
+    if !intent.accepts(&output) {
+        return Err(());
+    }
+    crate::serial::write_line(match intent {
+        crate::note_editor::StorageIntent::Open => "SORVETH NOTE SERVICE: open authorized",
+        crate::note_editor::StorageIntent::Save => "SORVETH NOTE SERVICE: save authorized",
+        crate::note_editor::StorageIntent::Reload => "SORVETH NOTE SERVICE: reload authorized",
+    });
+    Ok(NoteStoragePermit(intent))
+}

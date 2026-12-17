@@ -9,6 +9,18 @@ _start:
     leaq result(%rip), %rdi
     cmpb $1, (%rsi)
     jne finish
+    movzbl 1(%rsi), %eax
+    cmpb $3, %al
+    jb edit
+    cmpb $5, %al
+    ja finish
+    /* The trusted UI grants one operation. No filename, disk or payload. */
+    cmpw $0, 2(%rsi)
+    jne finish
+    movb $1, (%rdi)
+    movb %al, 1(%rdi)
+    jmp finish
+edit:
     movzbl 3(%rsi), %ecx
     cmpl $72, %ecx
     ja finish

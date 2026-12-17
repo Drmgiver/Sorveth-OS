@@ -579,13 +579,17 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
         if let Some(action) = keyboard.feed(byte) {
             #[cfg(feature = "qemu-note-editor")]
             {
+                use crate::note_editor::StorageIntent;
+                use crate::process_roots::request_note_storage;
                 let mut handled = true;
                 match action {
                     Action::OpenNote if scene.active == 0 => {
                         if scene.note.is_some() {
                             scene.focus[0] = 0;
                         } else {
-                            match crate::note_disk::open_document() {
+                            match request_note_storage(StorageIntent::Open)
+                                .and_then(crate::note_disk::open_document)
+                            {
                                 Ok(doc) => {
                                     let restored = doc.generation() != 0;
                                     scene.show_note(doc);
@@ -654,7 +658,9 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                     Action::NoteSave if scene.note_focused() => {
                         let doc = scene.note.as_mut().unwrap();
                         if doc.dirty() || doc.generation() == 0 {
-                            match crate::note_disk::save_document(doc) {
+                            match request_note_storage(StorageIntent::Save)
+                                .and_then(|permit| crate::note_disk::save_document(permit, doc))
+                            {
                                 Ok(generation) if doc.saved(generation) => {
                                     scene.note_status = "SAVED TO DISK";
                                     crate::serial::write_line(
@@ -669,7 +675,9 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         }
                     }
                     Action::NoteReload if scene.note_focused() => {
-                        match crate::note_disk::open_document() {
+                        match request_note_storage(StorageIntent::Reload)
+                            .and_then(crate::note_disk::open_document)
+                        {
                             Ok(doc) => scene.show_note(doc),
                             Err(()) => scene.note_status = "SAVE FAILED",
                         }

@@ -220,7 +220,16 @@ pub(crate) fn probe() -> ! {
 
 /// Read exactly the two guarded slots into a bounded editor document.
 #[cfg(feature = "qemu-note-editor")]
-pub(crate) fn open_document() -> Result<crate::note_editor::Document, ()> {
+pub(crate) fn open_document(
+    permit: crate::process_roots::NoteStoragePermit,
+) -> Result<crate::note_editor::Document, ()> {
+    use crate::note_editor::StorageIntent;
+    if !matches!(
+        permit.into_intent(),
+        StorageIntent::Open | StorageIntent::Reload
+    ) {
+        return Err(());
+    }
     let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
     let slots = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
     let revision = sorveth_note::open(&slots).map_err(|_| ())?;
@@ -230,7 +239,13 @@ pub(crate) fn open_document() -> Result<crate::note_editor::Document, ()> {
 /// Serialize the single editor's save on the guarded disk. Refuse an
 /// unexpected on-disk generation, then flush and reread the exact new record.
 #[cfg(feature = "qemu-note-editor")]
-pub(crate) fn save_document(doc: &crate::note_editor::Document) -> Result<u32, ()> {
+pub(crate) fn save_document(
+    permit: crate::process_roots::NoteStoragePermit,
+    doc: &crate::note_editor::Document,
+) -> Result<u32, ()> {
+    if permit.into_intent() != crate::note_editor::StorageIntent::Save {
+        return Err(());
+    }
     let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
     let slots = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
     let generation = sorveth_note::open(&slots)

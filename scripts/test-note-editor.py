@@ -74,10 +74,19 @@ def main(folder,mode):
                     capture("dirty-close-refused",EXPECTED)
                     key("f2","SORVETH NOTE EDITOR: saved and verified")
                     capture("saved",EXPECTED)
+                    key("x",mark)
+                    capture("before-reload",EXPECTED+"X")
+                    key("f3","SORVETH NOTE SERVICE: reload authorized")
+                    capture("reloaded",EXPECTED)
                     key("esc","SORVETH SPACE PROBE: studio resources")
                     key("n","SORVETH NOTE EDITOR: recovered")
                     capture("reopened",EXPECTED)
                 key("esc","SORVETH SPACE PROBE: studio resources")
+            markers=log.read_text(errors="replace")
+            for intent,count in (("open",2 if mode=="first" else 1),
+                                 ("save",int(mode=="first")),
+                                 ("reload",int(mode=="first"))):
+                assert markers.count(f"SORVETH NOTE SERVICE: {intent} authorized")==count
             # Explicitly close the saved editor and exit QEMU gracefully after
             # the guest's verified flush; not a full native shutdown service.
             cmd("quit")

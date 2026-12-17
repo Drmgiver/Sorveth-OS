@@ -18,6 +18,55 @@ pub(crate) enum EditResult {
     Full,
 }
 
+/// Trusted UI intent. The client may request only this exact operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum StorageIntent {
+    Open = 3,
+    Save = 4,
+    Reload = 5,
+}
+
+impl StorageIntent {
+    pub(crate) fn mailbox(self) -> [u8; MAILBOX_SIZE] {
+        let mut input = [0; MAILBOX_SIZE];
+        input[..2].copy_from_slice(&[1, self as u8]);
+        input
+    }
+
+    pub(crate) fn accepts(self, output: &[u8; FRAME_SIZE]) -> bool {
+        output[..2] == [1, self as u8] && output[2..].iter().all(|&b| b == 0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn storage_request_is_exact_and_carries_no_payload() {
+    for intent in [
+        StorageIntent::Open,
+        StorageIntent::Save,
+        StorageIntent::Reload,
+    ] {
+        assert_eq!(&intent.mailbox()[..2], &[1, intent as u8]);
+        assert!(intent.mailbox()[2..].iter().all(|&b| b == 0));
+        let mut frame = [0; FRAME_SIZE];
+        frame[..2].copy_from_slice(&[1, intent as u8]);
+        assert!(intent.accepts(&frame));
+        for index in 0..FRAME_SIZE {
+            frame[index] ^= 1;
+            assert!(!intent.accepts(&frame));
+            frame[index] ^= 1;
+        }
+        for other in [
+            StorageIntent::Open,
+            StorageIntent::Save,
+            StorageIntent::Reload,
+        ] {
+            assert_eq!(other.accepts(&frame), intent == other);
+        }
+    }
+}
+
 pub(crate) struct Document {
     bytes: [u8; CAPACITY],
     len: usize,
