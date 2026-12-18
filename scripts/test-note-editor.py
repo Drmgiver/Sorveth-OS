@@ -2,6 +2,7 @@
 """Actual Space editor keyboard input, screenshot pixels and fresh boot."""
 import importlib.util
 import json
+import re
 from pathlib import Path
 import socket
 import sys
@@ -74,6 +75,8 @@ def main(folder,mode):
                     capture("dirty-close-refused",EXPECTED)
                     key("f2","SORVETH NOTE EDITOR: saved and verified")
                     capture("saved",EXPECTED)
+                    key("f4","SORVETH SPACE PROBE: research")
+                    key("f4","SORVETH SPACE PROBE: studio notes")
                     key("x",mark)
                     capture("before-reload",EXPECTED+"X")
                     key("f3","SORVETH NOTE SERVICE: reload authorized")
@@ -87,6 +90,11 @@ def main(folder,mode):
                                  ("save",int(mode=="first")),
                                  ("reload",int(mode=="first"))):
                 assert markers.count(f"SORVETH NOTE SERVICE: {intent} authorized")==count
+            events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
+            expected=list(range(1,14))+[1] if mode=="first" else [1]
+            assert [int(event,16) for event in events]==expected,events
+            lifetimes=re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)
+            assert lifetimes==["created","retired"]*(2 if mode=="first" else 1),lifetimes
             # Explicitly close the saved editor and exit QEMU gracefully after
             # the guest's verified flush; not a full native shutdown service.
             cmd("quit")

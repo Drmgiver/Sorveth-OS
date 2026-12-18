@@ -5,6 +5,7 @@
 .global _start
 .type _start,@function
 _start:
+    incq session_events(%rip)
     leaq mailbox(%rip), %rsi
     leaq result(%rip), %rdi
     cmpb $1, (%rsi)
@@ -107,3 +108,7 @@ mailbox:
 .balign 4
 result:
     .zero 133
+
+.balign 8
+session_events:
+    .zero 8

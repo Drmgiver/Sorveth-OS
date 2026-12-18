@@ -546,6 +546,8 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
     let mut mouse = Mouse::default();
     scene.draw(fb.width, fb.height, &mut surface);
     crate::serial::write_line("SORVETH SPACE PROBE: ready");
+    #[cfg(feature = "qemu-note-editor")]
+    let mut note_session: Option<crate::process_roots::NoteSession> = None;
     loop {
         let status = read(0x64);
         if status & 1 == 0 {
@@ -580,19 +582,24 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
             #[cfg(feature = "qemu-note-editor")]
             {
                 use crate::note_editor::StorageIntent;
-                use crate::process_roots::request_note_storage;
+                use crate::process_roots::{request_note_storage, NoteSession};
                 let mut handled = true;
                 match action {
                     Action::OpenNote if scene.active == 0 => {
                         if scene.note.is_some() {
                             scene.focus[0] = 0;
                         } else {
-                            match request_note_storage(StorageIntent::Open)
+                            let mut session = NoteSession::start().unwrap_or_else(|| {
+                                crate::serial::write_line("FATAL: Notes session could not start");
+                                crate::halt_forever()
+                            });
+                            match request_note_storage(&mut session, StorageIntent::Open)
                                 .and_then(crate::note_disk::open_document)
                             {
                                 Ok(doc) => {
                                     let restored = doc.generation() != 0;
                                     scene.show_note(doc);
+                                    note_session = Some(session);
                                     crate::serial::write_line(if restored {
                                         "SORVETH NOTE EDITOR: recovered"
                                     } else {
@@ -600,6 +607,9 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                                     });
                                 }
                                 Err(()) => {
+                                    if session.retire().is_none() {
+                                        crate::halt_forever();
+                                    }
                                     scene.note_status = "STORAGE REFUSED";
                                     crate::serial::write_line(
                                         "SORVETH NOTE EDITOR: storage refused",
@@ -614,7 +624,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         use crate::note_editor::{EditResult, Event};
                         let event = Event::Append(ch);
                         let Some(frame) =
-                            (unsafe { crate::process_roots::run_space_note(&doc.mailbox(event)) })
+                            note_session.as_mut().unwrap().dispatch(&doc.mailbox(event))
                         else {
                             crate::serial::write_line(
                                 "FATAL: linked Notes event did not finish cleanly",
@@ -637,7 +647,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         use crate::note_editor::{EditResult, Event};
                         let event = Event::Backspace;
                         let Some(frame) =
-                            (unsafe { crate::process_roots::run_space_note(&doc.mailbox(event)) })
+                            note_session.as_mut().unwrap().dispatch(&doc.mailbox(event))
                         else {
                             crate::serial::write_line(
                                 "FATAL: linked Notes event did not finish cleanly",
@@ -658,8 +668,11 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                     Action::NoteSave if scene.note_focused() => {
                         let doc = scene.note.as_mut().unwrap();
                         if doc.dirty() || doc.generation() == 0 {
-                            match request_note_storage(StorageIntent::Save)
-                                .and_then(|permit| crate::note_disk::save_document(permit, doc))
+                            match request_note_storage(
+                                note_session.as_mut().unwrap(),
+                                StorageIntent::Save,
+                            )
+                            .and_then(|permit| crate::note_disk::save_document(permit, doc))
                             {
                                 Ok(generation) if doc.saved(generation) => {
                                     scene.note_status = "SAVED TO DISK";
@@ -675,8 +688,11 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         }
                     }
                     Action::NoteReload if scene.note_focused() => {
-                        match request_note_storage(StorageIntent::Reload)
-                            .and_then(crate::note_disk::open_document)
+                        match request_note_storage(
+                            note_session.as_mut().unwrap(),
+                            StorageIntent::Reload,
+                        )
+                        .and_then(crate::note_disk::open_document)
                         {
                             Ok(doc) => scene.show_note(doc),
                             Err(()) => scene.note_status = "SAVE FAILED",
@@ -687,6 +703,9 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                             scene.focus[0] = 0;
                             scene.note_status = "SAVE OR F3 DISCARD";
                         } else {
+                            if note_session.take().unwrap().retire().is_none() {
+                                crate::halt_forever();
+                            }
                             let Some(frame) =
                                 (unsafe { crate::process_roots::run_space_board(None) })
                             else {
@@ -739,6 +758,14 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                 scene.focus[0] = 0;
             }
             scene.apply(action);
+            #[cfg(feature = "qemu-note-editor")]
+            if scene.note.is_none() {
+                if let Some(session) = note_session.take() {
+                    if session.retire().is_none() {
+                        crate::halt_forever();
+                    }
+                }
+            }
             scene.draw(fb.width, fb.height, &mut surface);
             crate::serial::write_line(match (scene.active, scene.focused()) {
                 (0, Some(0)) => "SORVETH SPACE PROBE: studio notes",

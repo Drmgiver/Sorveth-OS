@@ -3812,8 +3812,215 @@ mod tests {
     }
 }
 
-/// Run the separately linked test ELF with independently audited RX code,
-/// RW/NX image data and RW/NX stack, then reclaim all of its frames.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
+struct LinkedImage {
+    process: Process,
+    identity: ProcessIdentity,
+    code_page: Mapping,
+    stack_page: Mapping,
+    data_page: Mapping,
+    entry: u64,
+    stack_top: u64,
+    exit_rip: u64,
+    output_offset: usize,
+    pages: u64,
+    claims: usize,
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
+fn load_linked_image(
+    bytes: &[u8],
+    input: Option<(&[u8], usize)>,
+    resident_note: bool,
+) -> Option<LinkedImage> {
+    use crate::process_image::{materialize_segment, parse_with_load_bias};
+
+    let pool = &crate::FRAME_POOL;
+    let pages = pool.status().ok()?.available_pages;
+    let claims = pool.claim_count().ok()?;
+    let process = unsafe { create_process_root(pool) }.ok()?;
+    let (_, slot) = process_root(process)?;
+    let bias = user_base(slot)?;
+    let layout = parse_with_load_bias(bytes, bias).ok()?;
+    let code = layout.segments[0]?;
+    let data = layout.segments[1]?;
+    if layout.image_type != 3
+        || layout.segment_count != 2
+        || layout.image_pages != 2
+        || layout.entry != bias
+        || code.virtual_address != bias
+        || data.virtual_address != bias.checked_add(2 * PAGE)?
+        || code.flags != 5
+        || data.flags != 6
+        || code.page_count != 1
+        || data.page_count != 1
+    {
+        return None;
+    }
+    let mut code_bytes = [0u8; PAGE as usize];
+    let mut data_bytes = [0u8; PAGE as usize];
+    materialize_segment(
+        bytes,
+        code,
+        code_bytes.get_mut(..code.memory_size as usize)?,
+    )
+    .ok()?;
+    materialize_segment(
+        bytes,
+        data,
+        data_bytes.get_mut(..data.memory_size as usize)?,
+    )
+    .ok()?;
+    // The trusted caller supplies the exact mailbox layout for this
+    // independently linked, bundled client. No app-selected address,
+    // length, offset, or direct physical window is exposed.
+    let output_offset = if let Some((input, offset)) = input {
+        let data_end = if resident_note {
+            224
+        } else {
+            offset.checked_add(133)?
+        };
+        if input.len() > offset
+            || offset.checked_add(133)? > PAGE as usize
+            || data.file_size != offset as u64
+            || data.memory_size != data_end as u64
+        {
+            return None;
+        }
+        data_bytes.get_mut(..input.len())?.copy_from_slice(input);
+        offset
+    } else {
+        4
+    };
+    let code_page = unsafe { map_dynamic_process_code_page(process, &code_bytes, pool) }.ok()?;
+    let stack_page = unsafe { map_dynamic_process_stack_page(process, pool) }.ok()?;
+    let data_page =
+        unsafe { map_dynamic_aux_leaf(DynamicAuxLeaf::ImageData, process, pool) }.ok()?;
+    if code_page.virtual_address != code.virtual_address
+        || data_page.virtual_address != data.virtual_address
+        || stack_page.virtual_address != bias.checked_add(PAGE)?
+        || code_page.physical_address == data_page.physical_address
+        || stack_page.physical_address == code_page.physical_address
+        || stack_page.physical_address == data_page.physical_address
+    {
+        return None;
+    }
+    let code_matches = unsafe {
+        crate::root::with_physical_window(code_page.physical_address, |window| {
+            (0..PAGE as usize)
+                .all(|index| ptr::read_volatile(window.add(index)) == code_bytes[index])
+        })
+    }
+    .ok()?;
+    let data_matches = unsafe {
+        crate::root::with_physical_window(data_page.physical_address, |window| {
+            ptr::copy_nonoverlapping(data_bytes.as_ptr(), window, PAGE as usize);
+            (0..PAGE as usize)
+                .all(|index| ptr::read_volatile(window.add(index)) == data_bytes[index])
+        })
+    }
+    .ok()?;
+    let identity = process_identity(process)?;
+    if !code_matches
+        || !data_matches
+        || unsafe { checked_process_root_identity(identity) }.is_none()
+    {
+        return None;
+    }
+    // The linked INT 0x80 is followed only by a two-byte UD2 guard.
+    // INT saves the RIP of that next instruction in its hardware frame.
+    let trap_offset = (code.file_size as usize).checked_sub(2)?;
+    if code_bytes.get(trap_offset.checked_sub(2)?..trap_offset + 2)? != [0xcd, 0x80, 0x0f, 0x0b] {
+        return None;
+    }
+    let exit_rip = layout.entry.checked_add(trap_offset as u64)?;
+    let stack_top = stack_page.virtual_address.checked_add(PAGE - 16)?;
+    Some(LinkedImage {
+        process,
+        identity,
+        code_page,
+        stack_page,
+        data_page,
+        entry: layout.entry,
+        stack_top,
+        exit_rip,
+        output_offset,
+        pages,
+        claims,
+    })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "qemu-native-fixture", feature = "qemu-space")
+))]
+impl LinkedImage {
+    fn dispatch(&self) -> Option<([u8; 133], u64)> {
+        if process_identity(self.process) != Some(self.identity) {
+            return None;
+        }
+        unsafe {
+            crate::address_scheduler::run_linked_elf_fixture(
+                self.process,
+                self.entry,
+                self.stack_top,
+                self.exit_rip,
+            )
+        }
+        .ok()?;
+        let output = unsafe {
+            crate::root::with_physical_window(self.data_page.physical_address, |window| {
+                let mut copied = [0u8; 133];
+                for (i, value) in copied.iter_mut().enumerate() {
+                    *value = ptr::read_volatile(window.add(self.output_offset + i));
+                }
+                copied
+            })
+        }
+        .ok()?;
+        let stack_word = unsafe {
+            crate::root::with_physical_window(self.stack_page.physical_address, |window| {
+                ptr::read_volatile(window.add(PAGE as usize - 24).cast::<u64>())
+            })
+        }
+        .ok()?;
+        Some((output, stack_word))
+    }
+
+    fn retire(self) -> Option<()> {
+        let pool = &crate::FRAME_POOL;
+        if process_identity(self.process) != Some(self.identity) {
+            return None;
+        }
+        unsafe {
+            unmap_dynamic_aux_leaf(
+                DynamicAuxLeaf::ImageData,
+                self.process,
+                self.data_page,
+                pool,
+            )
+        }
+        .ok()?;
+        unsafe { unmap_dynamic_process_stack_page(self.process, self.stack_page, pool) }.ok()?;
+        unsafe { unmap_dynamic_process_page(self.process, self.code_page, pool) }.ok()?;
+        unsafe { retire_process_root(self.process, pool) }.ok()?;
+        if pool.status().ok()?.available_pages != self.pages
+            || pool.claim_count().ok()? != self.claims
+            || process_root_for_identity(self.identity).is_some()
+        {
+            return None;
+        }
+        Some(())
+    }
+}
+
+/// Run a one-shot Board or boot-test ELF, then reclaim all frames.
 #[cfg(all(
     target_arch = "x86_64",
     any(feature = "qemu-native-fixture", feature = "qemu-space")
@@ -3822,146 +4029,10 @@ unsafe fn run_linked_image(
     bytes: &[u8],
     input: Option<(&[u8], usize)>,
 ) -> Option<([u8; 133], u64)> {
-    use crate::process_image::{materialize_segment, parse_with_load_bias};
-
-    fn verify(bytes: &[u8], input: Option<(&[u8], usize)>) -> Option<([u8; 133], u64)> {
-        let pool = &crate::FRAME_POOL;
-        let pages = pool.status().ok()?.available_pages;
-        let claims = pool.claim_count().ok()?;
-        let process = unsafe { create_process_root(pool) }.ok()?;
-        let (_, slot) = process_root(process)?;
-        let bias = user_base(slot)?;
-        let layout = parse_with_load_bias(bytes, bias).ok()?;
-        let code = layout.segments[0]?;
-        let data = layout.segments[1]?;
-        if layout.image_type != 3
-            || layout.segment_count != 2
-            || layout.image_pages != 2
-            || layout.entry != bias
-            || code.virtual_address != bias
-            || data.virtual_address != bias.checked_add(2 * PAGE)?
-            || code.flags != 5
-            || data.flags != 6
-            || code.page_count != 1
-            || data.page_count != 1
-        {
-            return None;
-        }
-        let mut code_bytes = [0u8; PAGE as usize];
-        let mut data_bytes = [0u8; PAGE as usize];
-        materialize_segment(
-            bytes,
-            code,
-            code_bytes.get_mut(..code.memory_size as usize)?,
-        )
-        .ok()?;
-        materialize_segment(
-            bytes,
-            data,
-            data_bytes.get_mut(..data.memory_size as usize)?,
-        )
-        .ok()?;
-        // The trusted caller supplies the exact mailbox layout for this
-        // independently linked, bundled client. No app-selected address,
-        // length, offset, or direct physical window is exposed.
-        let output_offset = if let Some((input, offset)) = input {
-            if input.len() > offset
-                || offset.checked_add(133)? > PAGE as usize
-                || data.file_size != offset as u64
-                || data.memory_size != (offset + 133) as u64
-            {
-                return None;
-            }
-            data_bytes.get_mut(..input.len())?.copy_from_slice(input);
-            offset
-        } else {
-            4
-        };
-        let code_page =
-            unsafe { map_dynamic_process_code_page(process, &code_bytes, pool) }.ok()?;
-        let stack_page = unsafe { map_dynamic_process_stack_page(process, pool) }.ok()?;
-        let data_page =
-            unsafe { map_dynamic_aux_leaf(DynamicAuxLeaf::ImageData, process, pool) }.ok()?;
-        if code_page.virtual_address != code.virtual_address
-            || data_page.virtual_address != data.virtual_address
-            || stack_page.virtual_address != bias.checked_add(PAGE)?
-            || code_page.physical_address == data_page.physical_address
-            || stack_page.physical_address == code_page.physical_address
-            || stack_page.physical_address == data_page.physical_address
-        {
-            return None;
-        }
-        let code_matches = unsafe {
-            crate::root::with_physical_window(code_page.physical_address, |window| {
-                (0..PAGE as usize)
-                    .all(|index| ptr::read_volatile(window.add(index)) == code_bytes[index])
-            })
-        }
-        .ok()?;
-        let data_matches = unsafe {
-            crate::root::with_physical_window(data_page.physical_address, |window| {
-                ptr::copy_nonoverlapping(data_bytes.as_ptr(), window, PAGE as usize);
-                (0..PAGE as usize)
-                    .all(|index| ptr::read_volatile(window.add(index)) == data_bytes[index])
-            })
-        }
-        .ok()?;
-        let identity = process_identity(process)?;
-        if !code_matches
-            || !data_matches
-            || unsafe { checked_process_root_identity(identity) }.is_none()
-        {
-            return None;
-        }
-        // The linked INT 0x80 is followed only by a two-byte UD2 guard.
-        // INT saves the RIP of that next instruction in its hardware frame.
-        let trap_offset = (code.file_size as usize).checked_sub(2)?;
-        if code_bytes.get(trap_offset.checked_sub(2)?..trap_offset + 2)? != [0xcd, 0x80, 0x0f, 0x0b]
-        {
-            return None;
-        }
-        let exit_rip = layout.entry.checked_add(trap_offset as u64)?;
-        let stack_top = stack_page.virtual_address.checked_add(PAGE - 16)?;
-        unsafe {
-            crate::address_scheduler::run_linked_elf_fixture(
-                process,
-                layout.entry,
-                stack_top,
-                exit_rip,
-            )
-        }
-        .ok()?;
-        let output = unsafe {
-            crate::root::with_physical_window(data_page.physical_address, |window| {
-                let mut copied = [0u8; 133];
-                for (i, value) in copied.iter_mut().enumerate() {
-                    *value = ptr::read_volatile(window.add(output_offset + i));
-                }
-                copied
-            })
-        }
-        .ok()?;
-        let stack_word = unsafe {
-            crate::root::with_physical_window(stack_page.physical_address, |window| {
-                ptr::read_volatile(window.add(PAGE as usize - 24).cast::<u64>())
-            })
-        }
-        .ok()?;
-        unsafe { unmap_dynamic_aux_leaf(DynamicAuxLeaf::ImageData, process, data_page, pool) }
-            .ok()?;
-        unsafe { unmap_dynamic_process_stack_page(process, stack_page, pool) }.ok()?;
-        unsafe { unmap_dynamic_process_page(process, code_page, pool) }.ok()?;
-        unsafe { retire_process_root(process, pool) }.ok()?;
-        if pool.status().ok()?.available_pages != pages
-            || pool.claim_count().ok()? != claims
-            || process_root_for_identity(identity).is_some()
-        {
-            return None;
-        }
-        Some((output, stack_word))
-    }
-
-    verify(bytes, input)
+    let image = load_linked_image(bytes, input, false)?;
+    let result = image.dispatch()?;
+    image.retire()?;
+    Some(result)
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-native-fixture"))]
@@ -3992,18 +4063,69 @@ pub(crate) unsafe fn run_space_board(previous: Option<u8>) -> Option<crate::spac
     crate::space::ClientFrame::parse(output[..132].try_into().ok()?, output[132])
 }
 
-/// Dispatch one bounded Notes event to its independently linked CPL3 image.
-/// The kernel owns the mailbox copy and reclaims the root before accepting
-/// the returned draft; the app has no raw storage capability.
+/// One Notes window keeps one address space and one app-private counter.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
-pub(crate) unsafe fn run_space_note(input: &[u8; 76]) -> Option<[u8; 133]> {
-    let (output, _) = unsafe {
-        run_linked_image(
+pub(crate) struct NoteSession {
+    image: LinkedImage,
+    completed: u64,
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
+impl NoteSession {
+    pub(crate) fn start() -> Option<Self> {
+        let image = load_linked_image(
             include_bytes!(concat!(env!("OUT_DIR"), "/space-note.elf")),
-            Some((input, 76)),
-        )
-    }?;
-    Some(output)
+            Some((&[0; 76], 76)),
+            true,
+        )?;
+        crate::serial::write_line("SORVETH NOTE SESSION: created");
+        Some(Self {
+            image,
+            completed: 0,
+        })
+    }
+
+    pub(crate) fn retire(self) -> Option<()> {
+        self.image.retire()?;
+        crate::serial::write_line("SORVETH NOTE SESSION: retired");
+        Some(())
+    }
+
+    pub(crate) fn dispatch(&mut self, input: &[u8; 76]) -> Option<[u8; 133]> {
+        let pool = &crate::FRAME_POOL;
+        let pages = pool.status().ok()?.available_pages;
+        let claims = pool.claim_count().ok()?;
+        let expected = self.completed.checked_add(1)?;
+        let physical = self.image.data_page.physical_address;
+        // Reset only the bounded mailbox and result. The counter at offset
+        // 216 is initialized at load and is written only by the native app.
+        unsafe {
+            crate::root::with_physical_window(physical, |window| {
+                ptr::copy_nonoverlapping(input.as_ptr(), window, 76);
+                ptr::write_bytes(window.add(76), 0, 133);
+            })
+        }
+        .ok()?;
+        let (output, _) = self.image.dispatch()?;
+        let observed = unsafe {
+            crate::root::with_physical_window(physical, |window| {
+                ptr::read_volatile(window.add(216).cast::<u64>())
+            })
+        }
+        .ok()?;
+        if observed != expected
+            || process_identity(self.image.process) != Some(self.image.identity)
+            || pool.status().ok()?.available_pages != pages
+            || pool.claim_count().ok()? != claims
+        {
+            return None;
+        }
+        self.completed = observed;
+        crate::serial::write("SORVETH NOTE SESSION: event ");
+        crate::serial::write_hex_u64(observed);
+        crate::serial::write_line("");
+        Some(output)
+    }
 }
 
 /// Single-use receipt from the private mailbox of the scheduler-selected
@@ -4019,13 +4141,14 @@ impl NoteStoragePermit {
 }
 
 /// Mint a permit only after the scheduled process returned the exact UI
-/// intent and its private root and frames were reclaimed. This is a
+/// intent and execution returned to the audited kernel root. This is a
 /// synchronous single-document prototype, not a general storage syscall.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
 pub(crate) fn request_note_storage(
+    session: &mut NoteSession,
     intent: crate::note_editor::StorageIntent,
 ) -> Result<NoteStoragePermit, ()> {
-    let output = unsafe { run_space_note(&intent.mailbox()) }.ok_or_else(|| {
+    let output = session.dispatch(&intent.mailbox()).ok_or_else(|| {
         crate::serial::write_line("FATAL: linked Notes storage request did not finish cleanly");
         crate::halt_forever()
     })?;
