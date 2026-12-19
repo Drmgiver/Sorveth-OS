@@ -109,6 +109,7 @@ mailbox:
 result:
     .zero 133
 
-.balign 8
+/* Pad the end of result without raising the alignment of the BSS section. */
+.zero 7
 session_events:
     .zero 8
