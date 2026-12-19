@@ -75,8 +75,11 @@ def main(folder,mode):
                     capture("dirty-close-refused",EXPECTED)
                     key("f2","SORVETH NOTE EDITOR: saved and verified")
                     capture("saved",EXPECTED)
-                    key("f4","SORVETH SPACE PROBE: research")
-                    key("f4","SORVETH SPACE PROBE: studio notes")
+                    # In Notes, Space types text and F4 changes Spaces.
+                    # Research does not have Notes focus, so Space returns.
+                    key("f4","SORVETH SPACE PROBE: research reading")
+                    key("spc","SORVETH SPACE PROBE: studio notes")
+                    capture("returned-from-research",EXPECTED)
                     key("x",mark)
                     capture("before-reload",EXPECTED+"X")
                     key("f3","SORVETH NOTE SERVICE: reload authorized")
