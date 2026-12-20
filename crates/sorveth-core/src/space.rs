@@ -244,13 +244,12 @@ impl Scene {
             surface.text(18, row + 10, title, 2, if active { INK } else { TEXT });
         }
         surface.text(16, height - 78, "TAB FOCUS", 1, TEXT);
+        surface.text(16, height - 62, "F4 SWITCH SPACE", 1, TEXT);
         #[cfg(feature = "qemu-note-editor")]
         if self.note_focused() {
             surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
-            surface.text(16, height - 62, "F4 SPACE", 1, TEXT);
             surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
         } else {
-            surface.text(16, height - 62, "SPACE SWITCH", 1, TEXT);
             if self.active == 0 {
                 surface.text(16, height - 94, "N NOTE", 1, FOCUSED);
                 if self.note_status == "STORAGE REFUSED" {
@@ -258,8 +257,6 @@ impl Scene {
                 }
             }
         }
-        #[cfg(not(feature = "qemu-note-editor"))]
-        surface.text(16, height - 62, "SPACE SWITCH", 1, TEXT);
         #[cfg(feature = "qemu-note-editor")]
         let show_board_shortcut = !self.note_focused();
         #[cfg(not(feature = "qemu-note-editor"))]
@@ -380,6 +377,7 @@ struct Keyboard {
     released: bool,
     translated: bool,
     close_held: bool,
+    switch_held: bool,
     #[cfg(feature = "qemu-note-editor")]
     editing: bool,
 }
@@ -407,8 +405,18 @@ impl Keyboard {
             self.close_held = false;
             return None;
         }
+        let switch_scan = if self.translated { 0x3e } else { 0x0c };
+        if (self.translated && byte == (switch_scan | 0x80)) || (released && byte == switch_scan) {
+            self.switch_held = false;
+            return None;
+        }
         if released {
             return None;
+        }
+        // F4 belongs to the workspace, not to the focused application.
+        if byte == switch_scan {
+            return (!core::mem::replace(&mut self.switch_held, true))
+                .then_some(Action::SwitchSpace);
         }
         if byte == close_scan {
             return (!core::mem::replace(&mut self.close_held, true))
@@ -421,7 +429,6 @@ impl Keyboard {
                 (true, 0x0e) | (false, 0x66) => Some(Action::NoteBackspace),
                 (true, 0x3c) | (false, 0x06) => Some(Action::NoteSave),
                 (true, 0x3d) | (false, 0x04) => Some(Action::NoteReload),
-                (true, 0x3e) | (false, 0x0c) => Some(Action::SwitchSpace),
                 _ => crate::note_editor::character(self.translated, byte).map(Action::NoteChar),
             };
         }
@@ -891,6 +898,35 @@ mod tests {
         assert_eq!(key.feed(0x76), None);
         assert_eq!(key.feed(0x76), Some(Action::CloseFocused));
         assert_eq!(key.feed(0x32), Some(Action::OpenBoard));
+    }
+
+    #[test]
+    fn f4_switches_once_per_press_in_both_scan_sets() {
+        for (translated, make, release, space) in [
+            (true, 0x3e, &[0xbe][..], 0x39),
+            (false, 0x0c, &[0xf0, 0x0c][..], 0x29),
+        ] {
+            let mut keyboard = Keyboard {
+                translated,
+                ..Keyboard::default()
+            };
+            #[cfg(feature = "qemu-note-editor")]
+            {
+                keyboard.editing = true;
+                assert_eq!(keyboard.feed(space), Some(Action::NoteChar(b' ')));
+            }
+            assert_eq!(keyboard.feed(make), Some(Action::SwitchSpace));
+            #[cfg(feature = "qemu-note-editor")]
+            {
+                keyboard.editing = false;
+            }
+            assert_eq!(keyboard.feed(make), None);
+            for &byte in release {
+                assert_eq!(keyboard.feed(byte), None);
+            }
+            assert_eq!(keyboard.feed(make), Some(Action::SwitchSpace));
+            assert_eq!(keyboard.feed(space), Some(Action::SwitchSpace));
+        }
     }
 
     #[test]
