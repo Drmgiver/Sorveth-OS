@@ -602,7 +602,10 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                             });
                             match request_note_storage(&mut session, StorageIntent::Open)
                                 .and_then(crate::note_disk::open_document)
-                            {
+                                .and_then(|doc| {
+                                    session.load_draft(&doc)?;
+                                    Ok(doc)
+                                }) {
                                 Ok(doc) => {
                                     let restored = doc.generation() != 0;
                                     scene.show_note(doc);
@@ -630,8 +633,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         let doc = scene.note.as_mut().unwrap();
                         use crate::note_editor::{EditResult, Event};
                         let event = Event::Append(ch);
-                        let Some(frame) =
-                            note_session.as_mut().unwrap().dispatch(&doc.mailbox(event))
+                        let Some(frame) = note_session.as_mut().unwrap().dispatch(&event.mailbox())
                         else {
                             crate::serial::write_line(
                                 "FATAL: linked Notes event did not finish cleanly",
@@ -653,8 +655,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         let doc = scene.note.as_mut().unwrap();
                         use crate::note_editor::{EditResult, Event};
                         let event = Event::Backspace;
-                        let Some(frame) =
-                            note_session.as_mut().unwrap().dispatch(&doc.mailbox(event))
+                        let Some(frame) = note_session.as_mut().unwrap().dispatch(&event.mailbox())
                         else {
                             crate::serial::write_line(
                                 "FATAL: linked Notes event did not finish cleanly",
@@ -701,7 +702,14 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         )
                         .and_then(crate::note_disk::open_document)
                         {
-                            Ok(doc) => scene.show_note(doc),
+                            Ok(doc) => {
+                                if note_session.as_mut().unwrap().load_draft(&doc).is_err() {
+                                    // A mismatched load reply cannot safely reconcile two drafts.
+                                    crate::serial::write_line("FATAL: Notes reload draft mismatch");
+                                    crate::halt_forever();
+                                }
+                                scene.show_note(doc);
+                            }
                             Err(()) => scene.note_status = "SAVE FAILED",
                         }
                     }

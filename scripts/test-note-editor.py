@@ -81,8 +81,15 @@ def main(folder,mode):
                     capture("returned-from-research",EXPECTED)
                     key("x",mark)
                     capture("before-reload",EXPECTED+"X")
-                    key("f3","SORVETH NOTE SERVICE: reload authorized")
+                    key("f3","SORVETH NOTE CLIENT: draft loaded")
                     capture("reloaded",EXPECTED)
+                    # Edit again without resending the text: a stale draft would
+                    # append to NOTE 27X, not the explicitly reloaded NOTE 27.
+                    key("x",mark)
+                    capture("edited-after-reload",EXPECTED+"X")
+                    key("backspace",mark)
+                    capture("restored-after-reload-edit",EXPECTED)
+                    key("f3","SORVETH NOTE CLIENT: draft loaded")
                     key("esc","SORVETH SPACE PROBE: studio resources")
                     key("n","SORVETH NOTE EDITOR: recovered")
                     capture("reopened",EXPECTED)
@@ -90,10 +97,12 @@ def main(folder,mode):
             markers=log.read_text(errors="replace")
             for intent,count in (("open",2 if mode=="first" else 1),
                                  ("save",int(mode=="first")),
-                                 ("reload",int(mode=="first"))):
+                                 ("reload",2 if mode=="first" else 0)):
                 assert markers.count(f"SORVETH NOTE SERVICE: {intent} authorized")==count
             events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
-            expected=list(range(1,14))+[1] if mode=="first" else [1]
+            expected=list(range(1,20))+[1,2] if mode=="first" else ([1] if mode=="wrong" else [1,2])
+            loads=4 if mode=="first" else (0 if mode=="wrong" else 1)
+            assert markers.count("SORVETH NOTE CLIENT: draft loaded")==loads
             assert [int(event,16) for event in events]==expected,events
             lifetimes=re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)
             assert lifetimes==["created","retired"]*(2 if mode=="first" else 1),lifetimes

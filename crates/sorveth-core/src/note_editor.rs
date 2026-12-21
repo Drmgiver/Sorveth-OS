@@ -11,6 +11,18 @@ pub(crate) enum Event {
     Append(u8),
     Backspace,
 }
+impl Event {
+    pub(crate) fn mailbox(self) -> [u8; MAILBOX_SIZE] {
+        let (op, ch) = match self {
+            Self::Append(ch) => (1, ch),
+            Self::Backspace => (2, 0),
+        };
+        let mut input = [0; MAILBOX_SIZE];
+        input[..3].copy_from_slice(&[1, op, ch]);
+        input
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EditResult {
     Changed,
@@ -67,6 +79,7 @@ fn storage_request_is_exact_and_carries_no_payload() {
     }
 }
 
+/// Last validated app snapshot, also carrying host-side save metadata.
 pub(crate) struct Document {
     bytes: [u8; CAPACITY],
     len: usize,
@@ -101,22 +114,22 @@ impl Document {
     pub(crate) fn dirty(&self) -> bool {
         self.dirty
     }
-    /// The kernel copies a single event and the last accepted draft to the
-    /// isolated client's fixed, versioned mailbox. Generation and authority
-    /// remain kernel-owned; no user-selected pointers are passed.
-    pub(crate) fn mailbox(&self, event: Event) -> [u8; MAILBOX_SIZE] {
-        let (op, ch) = match event {
-            Event::Append(ch) => (1, ch),
-            Event::Backspace => (2, 0),
-        };
-        let mut bytes = [0; MAILBOX_SIZE];
-        bytes[..4].copy_from_slice(&[1, op, ch, self.len as u8]);
-        bytes[4..4 + self.len].copy_from_slice(&self.bytes[..self.len]);
-        bytes
+    /// Send a disk snapshot only on open or explicit reload, never on edits.
+    pub(crate) fn load_mailbox(&self) -> [u8; MAILBOX_SIZE] {
+        let mut input = [0; MAILBOX_SIZE];
+        input[..4].copy_from_slice(&[1, 6, 0, self.len as u8]);
+        input[4..4 + self.len].copy_from_slice(&self.bytes[..self.len]);
+        input
+    }
+
+    pub(crate) fn accepts_load(&self, frame: &[u8; FRAME_SIZE]) -> bool {
+        frame[..4] == [1, 6, self.len as u8, 0]
+            && frame[4..4 + self.len] == self.bytes[..self.len]
+            && frame[4 + self.len..].iter().all(|&b| b == 0)
     }
 
     /// Validate the entire untrusted returned frame before changing the
-    /// draft. This intentionally tiny contract permits only the exact
+    /// kernel snapshot. This intentionally tiny contract permits only the exact
     /// requested edit, not a client-selected generation, storage operation,
     /// hidden bytes or unrelated changes. Malformed frames are atomic refusals.
     pub(crate) fn accept(
@@ -222,6 +235,30 @@ mod tests {
     }
 
     #[test]
+    fn only_load_carries_draft_and_acknowledgment_is_exact() {
+        let doc = Document::from_revision(Some(Revision {
+            generation: 3,
+            text: "NOTE 27",
+        }))
+        .unwrap();
+        let input = doc.load_mailbox();
+        assert_eq!(&input[..11], b"\x01\x06\x00\x07NOTE 27");
+        assert!(input[11..].iter().all(|&b| b == 0));
+        for (event, op, ch) in [(Event::Append(b'X'), 1, b'X'), (Event::Backspace, 2, 0)] {
+            let input = event.mailbox();
+            assert_eq!(input[..3], [1, op, ch]);
+            assert!(input[3..].iter().all(|&b| b == 0));
+        }
+        let mut frame = result(6, b"NOTE 27");
+        assert!(doc.accepts_load(&frame));
+        for i in 0..FRAME_SIZE {
+            frame[i] ^= 1;
+            assert!(!doc.accepts_load(&frame));
+            frame[i] ^= 1;
+        }
+    }
+
+    #[test]
     fn bounded_document_and_save_generation() {
         let mut doc = Document::from_revision(None).unwrap();
         assert!(!doc.dirty());
@@ -230,7 +267,7 @@ mod tests {
             Ok(EditResult::Unchanged)
         );
         assert!(!doc.dirty());
-        assert_eq!(&doc.mailbox(Event::Append(b'A'))[..4], &[1, 1, b'A', 0]);
+        assert_eq!(&Event::Append(b'A').mailbox()[..4], &[1, 1, b'A', 0]);
         assert_eq!(
             doc.accept(Event::Append(b'A'), &result(1, b"A")),
             Ok(EditResult::Changed)

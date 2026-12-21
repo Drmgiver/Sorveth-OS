@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* Native Notes: a bounded event-to-draft client, not a raw disk client.
-   The kernel owns window composition and persistence. */
+/* Native Notes keeps its bounded draft in the resident app mapping.
+   The kernel validates UI snapshots and owns persistence. */
 .section .text,"ax",@progbits
 .global _start
 .type _start,@function
@@ -11,67 +11,102 @@ _start:
     cmpb $1, (%rsi)
     jne finish
     movzbl 1(%rsi), %eax
+    cmpb $6, %al
+    je load_draft
     cmpb $3, %al
     jb edit
     cmpb $5, %al
     ja finish
-    /* The trusted UI grants one operation. No filename, disk or payload. */
+    /* Storage receipts carry no draft, generation, or pointer. */
     cmpw $0, 2(%rsi)
     jne finish
     movb $1, (%rdi)
     movb %al, 1(%rdi)
     jmp finish
-edit:
+
+load_draft:
+    cmpb $0, 2(%rsi)
+    jne finish
     movzbl 3(%rsi), %ecx
     cmpl $72, %ecx
     ja finish
-    /* Validate and copy the incoming text, without reading past its length. */
+    /* Validate the entire fixed input before changing resident bytes. */
     xorl %r8d, %r8d
-copy:
-    cmpl %ecx, %r8d
-    jae event
+validate_draft:
+    cmpl $72, %r8d
+    je install_draft
     movb 4(%rsi,%r8), %al
+    cmpl %ecx, %r8d
+    jae check_padding
     call supported
     testb %dl, %dl
     jz finish
-    movb %al, 4(%rdi,%r8)
+    jmp next_byte
+check_padding:
+    testb %al, %al
+    jnz finish
+next_byte:
     incl %r8d
-    jmp copy
-event:
-    movb $1, (%rdi)
-    movb %cl, 2(%rdi)
-    cmpb $1, 1(%rsi)
+    jmp validate_draft
+install_draft:
+    movb %cl, draft_len(%rip)
+    movb $1, draft_loaded(%rip)
+    leaq 4(%rsi), %rsi
+    leaq draft(%rip), %rdi
+    movl $72, %ecx
+    cld
+    rep movsb
+    movb $6, %al
+    jmp snapshot
+
+edit:
+    cmpb $1, draft_loaded(%rip)
+    jne finish
+    cmpb $0, 3(%rsi)
+    jne finish
+    leaq draft(%rip), %r8
+    movzbl draft_len(%rip), %ecx
+    cmpl $72, %ecx
+    ja finish
+    cmpb $1, %al
     je append
-    cmpb $2, 1(%rsi)
-    jne invalid
+    cmpb $2, %al
+    jne finish
     cmpb $0, 2(%rsi)
-    jne invalid
+    jne finish
     testl %ecx, %ecx
     jz unchanged
     decl %ecx
-    movb $0, 4(%rdi,%rcx)
+    movb $0, (%r8,%rcx)
     jmp changed
 append:
     movb 2(%rsi), %al
     call supported
     testb %dl, %dl
-    jz invalid
+    jz finish
     cmpl $72, %ecx
     je full
-    movb %al, 4(%rdi,%rcx)
+    movb %al, (%r8,%rcx)
     incl %ecx
 changed:
-    movb %cl, 2(%rdi)
-    movb $1, 1(%rdi)
-    jmp finish
+    movb %cl, draft_len(%rip)
+    movb $1, %al
+    jmp snapshot
 unchanged:
-    movb $2, 1(%rdi)
-    jmp finish
+    movb $2, %al
+    jmp snapshot
 full:
-    movb $3, 1(%rdi)
-    jmp finish
-invalid:
-    movb $0, 1(%rdi)
+    movb $3, %al
+snapshot:
+    leaq result(%rip), %rdi
+    movb $1, (%rdi)
+    movb %al, 1(%rdi)
+    movzbl draft_len(%rip), %ecx
+    movb %cl, 2(%rdi)
+    addq $4, %rdi
+    leaq draft(%rip), %rsi
+    cld
+    rep movsb
     jmp finish
 
 /* AL input, DL result. Only the editor's uppercase ASCII subset. */
@@ -113,3 +148,10 @@ result:
 .zero 7
 session_events:
     .zero 8
+/* These application bytes are not cleared between dispatches. */
+draft_loaded:
+    .zero 1
+draft_len:
+    .zero 1
+draft:
+    .zero 72

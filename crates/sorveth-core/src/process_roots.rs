@@ -3882,7 +3882,7 @@ fn load_linked_image(
     // length, offset, or direct physical window is exposed.
     let output_offset = if let Some((input, offset)) = input {
         let data_end = if resident_note {
-            224
+            224 + 2 + 72 // Counter end, draft metadata, and bounded draft bytes.
         } else {
             offset.checked_add(133)?
         };
@@ -4063,7 +4063,7 @@ pub(crate) unsafe fn run_space_board(previous: Option<u8>) -> Option<crate::spac
     crate::space::ClientFrame::parse(output[..132].try_into().ok()?, output[132])
 }
 
-/// One Notes window keeps one address space and one app-private counter.
+/// One Notes window keeps one address space with an app-private draft and counter.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
 pub(crate) struct NoteSession {
     image: LinkedImage,
@@ -4091,14 +4091,23 @@ impl NoteSession {
         Some(())
     }
 
+    pub(crate) fn load_draft(&mut self, doc: &crate::note_editor::Document) -> Result<(), ()> {
+        let frame = self.dispatch(&doc.load_mailbox()).ok_or(())?;
+        if !doc.accepts_load(&frame) {
+            return Err(());
+        }
+        crate::serial::write_line("SORVETH NOTE CLIENT: draft loaded");
+        Ok(())
+    }
+
     pub(crate) fn dispatch(&mut self, input: &[u8; 76]) -> Option<[u8; 133]> {
         let pool = &crate::FRAME_POOL;
         let pages = pool.status().ok()?.available_pages;
         let claims = pool.claim_count().ok()?;
         let expected = self.completed.checked_add(1)?;
         let physical = self.image.data_page.physical_address;
-        // Reset only the bounded mailbox and result. The counter at offset
-        // 216 is initialized at load and is written only by the native app.
+        // Reset only the mailbox and result. The native counter at 216
+        // and the app draft after it are initialized once, at load.
         unsafe {
             crate::root::with_physical_window(physical, |window| {
                 ptr::copy_nonoverlapping(input.as_ptr(), window, 76);
