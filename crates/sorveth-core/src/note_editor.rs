@@ -84,7 +84,8 @@ pub(crate) struct Document {
     bytes: [u8; CAPACITY],
     len: usize,
     generation: u32,
-    dirty: bool,
+    saved_bytes: [u8; CAPACITY],
+    saved_len: usize,
 }
 
 impl Document {
@@ -100,7 +101,8 @@ impl Document {
             bytes,
             len: text.len(),
             generation,
-            dirty: false,
+            saved_bytes: bytes,
+            saved_len: text.len(),
         })
     }
 
@@ -112,7 +114,7 @@ impl Document {
         self.generation
     }
     pub(crate) fn dirty(&self) -> bool {
-        self.dirty
+        self.len != self.saved_len || self.bytes != self.saved_bytes
     }
     /// Send a disk snapshot only on open or explicit reload, never on edits.
     pub(crate) fn load_mailbox(&self) -> [u8; MAILBOX_SIZE] {
@@ -183,7 +185,6 @@ impl Document {
             self.bytes.fill(0);
             self.bytes[..len].copy_from_slice(text);
             self.len = len;
-            self.dirty = true;
         }
         Ok(result)
     }
@@ -193,7 +194,8 @@ impl Document {
             return false;
         }
         self.generation = generation;
-        self.dirty = false;
+        self.saved_bytes = self.bytes;
+        self.saved_len = self.len;
         true
     }
 }
@@ -305,6 +307,68 @@ mod tests {
             text: "unsupported"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn dirty_tracks_exact_committed_revision_not_edit_history() {
+        let mut doc = Document::from_revision(Some(Revision {
+            generation: 5,
+            text: "AB",
+        }))
+        .unwrap();
+        assert_eq!(
+            doc.accept(Event::Backspace, &result(1, b"A")),
+            Ok(EditResult::Changed)
+        );
+        assert!(doc.dirty());
+        assert_eq!(
+            doc.accept(Event::Append(b'C'), &result(1, b"AC")),
+            Ok(EditResult::Changed)
+        );
+        assert!(doc.dirty()); // Equal length is not equal content.
+        assert!(!doc.saved(7));
+        assert!(doc.dirty());
+        assert_eq!(
+            doc.accept(Event::Backspace, &result(1, b"A")),
+            Ok(EditResult::Changed)
+        );
+        assert_eq!(
+            doc.accept(Event::Append(b'B'), &result(1, b"AB")),
+            Ok(EditResult::Changed)
+        );
+        assert!(!doc.dirty());
+        assert_eq!(doc.generation(), 5);
+        assert_eq!(
+            doc.accept(Event::Append(b'X'), &result(1, b"ABX")),
+            Ok(EditResult::Changed)
+        );
+        assert!(doc.saved(6));
+        assert!(!doc.dirty());
+        assert_eq!(
+            doc.accept(Event::Backspace, &result(1, b"AB")),
+            Ok(EditResult::Changed)
+        );
+        assert!(doc.dirty()); // The accepted save established a new baseline.
+        assert!(doc.accept(Event::Append(b'X'), &result(1, b"ABY")).is_err());
+        assert!(doc.dirty());
+        assert_eq!(
+            doc.accept(Event::Append(b'X'), &result(1, b"ABX")),
+            Ok(EditResult::Changed)
+        );
+        assert!(!doc.dirty());
+
+        let mut blank = Document::from_revision(None).unwrap();
+        assert_eq!(
+            blank.accept(Event::Append(b'Z'), &result(1, b"Z")),
+            Ok(EditResult::Changed)
+        );
+        assert!(blank.dirty());
+        assert_eq!(
+            blank.accept(Event::Backspace, &result(1, b"")),
+            Ok(EditResult::Changed)
+        );
+        assert!(!blank.dirty());
+        assert_eq!(blank.generation(), 0);
     }
 
     #[test]

@@ -14,6 +14,10 @@ EXPECTED="NOTE 27"
 GLYPHS={
     "N":[17,25,21,19,17,17,17],"O":[14,17,17,17,17,17,14],
     "T":[31,4,4,4,4,4,4],"E":[31,16,16,30,16,16,31],
+    "A":[14,17,17,31,17,17,17],"C":[14,17,16,16,16,17,14],
+    "D":[30,17,17,17,17,17,30],"G":[14,17,16,23,17,17,15],
+    "H":[17,17,17,31,17,17,17],"S":[15,16,16,14,1,1,30],
+    "U":[17,17,17,17,17,17,14],"V":[17,17,17,17,17,10,4],
     "X":[17,17,10,4,10,17,17]," ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],
 }
 def check_text(path,expected):
@@ -27,6 +31,15 @@ def check_text(path,expected):
                     for dx in range(2):
                         at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
                         assert int.from_bytes(data[at:at+3],"big")==color,(i,ch,row,col)
+def check_status(path,expected):
+    w,h,data=space.read_ppm(path)
+    x,y=w//4+34,h//8+24+h//2-16
+    for i,ch in enumerate(expected.ljust(18)):
+        for row,mask in enumerate(GLYPHS[ch]):
+            for col in range(6):
+                color=0x49dfc2 if col<5 and mask & (1<<(4-col)) else 0x121e2f
+                at=((y+row)*w+x+i*6+col)*3
+                assert int.from_bytes(data[at:at+3],"big")==color,(i,ch,row,col)
 def main(folder,mode):
     log=folder/"serial.log";sock=folder/"qmp.sock"
     space.until(sock.exists)
@@ -49,10 +62,11 @@ def main(folder,mode):
                 cmd("human-monitor-command",{"command-line":f"sendkey {name} 100"})
                 if mark:wait(mark,offset)
                 time.sleep(.20)
-            def capture(name,text):
+            def capture(name,text,status=None):
                 path=folder/(name+".ppm")
                 cmd("screendump",{"filename":str(path)})
                 check_text(path,text)
+                if status is not None:check_status(path,status)
                 space.save_png(path,folder/(name+".png"))
             cmd("qmp_capabilities")
             wait("SORVETH SPACE PROBE: ready")
@@ -86,22 +100,30 @@ def main(folder,mode):
                     # Edit again without resending the text: a stale draft would
                     # append to NOTE 27X, not the explicitly reloaded NOTE 27.
                     key("x",mark)
-                    capture("edited-after-reload",EXPECTED+"X")
+                    capture("edited-after-reload",EXPECTED+"X","UNSAVED")
                     key("backspace",mark)
-                    capture("restored-after-reload-edit",EXPECTED)
-                    key("f3","SORVETH NOTE CLIENT: draft loaded")
+                    capture("restored-after-reload-edit",EXPECTED,"NO CHANGES")
+                    # The exact saved text is restored by editing, not reloading.
+                    # A no-op save cannot bump the generation or invoke storage.
+                    key("f2","SORVETH NOTE EDITOR: unchanged save skipped")
+                    capture("unchanged-save",EXPECTED,"NO CHANGES")
                     key("esc","SORVETH SPACE PROBE: studio resources")
                     key("n","SORVETH NOTE EDITOR: recovered")
                     capture("reopened",EXPECTED)
+                if mode=="control":
+                    key("x","SORVETH NOTE CLIENT: linked edit accepted")
+                    capture("blank-edited","X","UNSAVED")
+                    key("backspace","SORVETH NOTE CLIENT: linked edit accepted")
+                    capture("blank-restored","","NO CHANGES")
                 key("esc","SORVETH SPACE PROBE: studio resources")
             markers=log.read_text(errors="replace")
             for intent,count in (("open",2 if mode=="first" else 1),
                                  ("save",int(mode=="first")),
-                                 ("reload",2 if mode=="first" else 0)):
+                                 ("reload",1 if mode=="first" else 0)):
                 assert markers.count(f"SORVETH NOTE SERVICE: {intent} authorized")==count
             events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
-            expected=list(range(1,20))+[1,2] if mode=="first" else ([1] if mode=="wrong" else [1,2])
-            loads=4 if mode=="first" else (0 if mode=="wrong" else 1)
+            expected=list(range(1,18))+[1,2] if mode=="first" else ([1] if mode=="wrong" else ([1,2,3,4] if mode=="control" else [1,2]))
+            loads=3 if mode=="first" else (0 if mode=="wrong" else 1)
             assert markers.count("SORVETH NOTE CLIENT: draft loaded")==loads
             assert [int(event,16) for event in events]==expected,events
             lifetimes=re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)

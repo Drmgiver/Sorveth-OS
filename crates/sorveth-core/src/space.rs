@@ -645,7 +645,11 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                                 crate::serial::write_line(
                                     "SORVETH NOTE CLIENT: linked edit accepted",
                                 );
-                                "UNSAVED"
+                                if doc.dirty() {
+                                    "UNSAVED"
+                                } else {
+                                    "NO CHANGES"
+                                }
                             }
                             Ok(EditResult::Full) => "NOTE FULL",
                             _ => "EDIT REFUSED",
@@ -667,9 +671,19 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                                 crate::serial::write_line(
                                     "SORVETH NOTE CLIENT: linked edit accepted",
                                 );
-                                ""
+                                if doc.dirty() {
+                                    "UNSAVED"
+                                } else {
+                                    "NO CHANGES"
+                                }
                             }
-                            Ok(EditResult::Unchanged) => "",
+                            Ok(EditResult::Unchanged) => {
+                                if doc.dirty() {
+                                    "UNSAVED"
+                                } else {
+                                    "NO CHANGES"
+                                }
+                            }
                             _ => "EDIT REFUSED",
                         };
                     }
@@ -693,6 +707,11 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                                     crate::serial::write_line("SORVETH NOTE EDITOR: save refused");
                                 }
                             }
+                        } else {
+                            scene.note_status = "NO CHANGES";
+                            crate::serial::write_line(
+                                "SORVETH NOTE EDITOR: unchanged save skipped",
+                            );
                         }
                     }
                     Action::NoteReload if scene.note_focused() => {
