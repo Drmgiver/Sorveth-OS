@@ -26,3 +26,7 @@ Normal builds and the existing Space regression do not use this path.
 QEMU reference: IDE IDENTIFY and flush support are described in
 https://github.com/qemu/qemu/blob/master/hw/ide/core.c ; PIIX device setup in
 https://github.com/qemu/qemu/blob/master/hw/ide/piix.c .
+
+M3-O extends this probe to a second isolated two-slot pair; the original
+pair's format and sector assignments remain unchanged. See
+[M3-O: bounded document pairs](M3-O-NOTE-PAIRS.md) for the extended fixture.

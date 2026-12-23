@@ -1,13 +1,17 @@
 //! Disposable PC/PIIX QEMU storage fixture only. Never enabled on a normal
 //! kernel. No arbitrary LBA access or firmware calls; no stable app ABI.
 use core::arch::asm;
-use sorveth_note::{Slot, SLOT_SIZE};
+use sorveth_note::{DocumentId, Slot, SLOT_SIZE};
 
 const BASE: u16 = 0x170;
 const ALT: u16 = 0x376;
 const SERIAL: &[u8; 20] = b"SVNOTE-VM-DATA-ONLY ";
 #[cfg(feature = "qemu-note-disk")]
 const TEXT: &str = "Sorveth native disk probe";
+#[cfg(feature = "qemu-note-disk")]
+const SECOND_DRAFT: &str = "Second independent note";
+#[cfg(feature = "qemu-note-disk")]
+const SECOND_TEXT: &str = "Second revised note";
 const BUSY: u8 = 0x80;
 const DRQ: u8 = 8;
 const ERROR: u8 = 0x21;
@@ -119,7 +123,7 @@ impl Disk {
     }
 
     unsafe fn select(&self, slot: usize) -> Result<(), Failure> {
-        if slot >= 2 {
+        if slot >= 4 {
             return Err(Failure::Unsupported);
         }
         wait(false)?;
@@ -147,8 +151,20 @@ impl Disk {
         Ok(bytes)
     }
 
-    unsafe fn write(&self, plan: &sorveth_note::Write) -> Result<(), Failure> {
-        self.select(plan.index)?;
+    unsafe fn read_pair(&self, document: DocumentId) -> Result<[Slot; 2], Failure> {
+        Ok([
+            self.read(document.sector(0).ok_or(Failure::Unsupported)?)?,
+            self.read(document.sector(1).ok_or(Failure::Unsupported)?)?,
+        ])
+    }
+
+    unsafe fn write(
+        &self,
+        document: DocumentId,
+        plan: &sorveth_note::Write,
+    ) -> Result<(), Failure> {
+        let sector = document.sector(plan.index).ok_or(Failure::Unsupported)?;
+        self.select(sector)?;
         out8(BASE + 7, 0x30);
         delay();
         wait(true)?;
@@ -160,7 +176,7 @@ impl Disk {
         out8(BASE + 7, 0xe7); // flush before any success marker
         delay();
         wait(false)?;
-        if self.read(plan.index)? != plan.bytes {
+        if self.read(sector)? != plan.bytes {
             return Err(Failure::Record);
         }
         Ok(())
@@ -170,13 +186,13 @@ impl Disk {
 #[cfg(feature = "qemu-note-disk")]
 unsafe fn check() -> Result<(), Failure> {
     let disk = Disk::bind()?;
-    let slots = [disk.read(0)?, disk.read(1)?];
+    let slots = disk.read_pair(DocumentId::First)?;
     match sorveth_note::open(&slots).map_err(|_| Failure::Record)? {
         None => {
             crate::serial::write_line("SORVETH NOTE DISK: blank");
             let plan = sorveth_note::plan_save(&slots, TEXT).map_err(|_| Failure::Record)?;
-            disk.write(&plan)?;
-            let reread = [disk.read(0)?, disk.read(1)?];
+            disk.write(DocumentId::First, &plan)?;
+            let reread = disk.read_pair(DocumentId::First)?;
             if sorveth_note::open(&reread).map_err(|_| Failure::Record)?
                 != Some(sorveth_note::Revision {
                     generation: 1,
@@ -192,6 +208,49 @@ unsafe fn check() -> Result<(), Failure> {
         }
         Some(_) => return Err(Failure::Record),
     }
+    // The second document uses independent sectors and a distinct record
+    // identity. Do not change the first pair, including its redundant sector.
+    let primary = disk.read_pair(DocumentId::First)?;
+    let second = DocumentId::Second;
+    let slots = disk.read_pair(second)?;
+    match sorveth_note::open_document(second, &slots).map_err(|_| Failure::Record)? {
+        None => {
+            let initial = sorveth_note::plan_document_save(second, &slots, SECOND_DRAFT)
+                .map_err(|_| Failure::Record)?;
+            disk.write(second, &initial)?;
+            let slots = disk.read_pair(second)?;
+            if sorveth_note::open_document(second, &slots).map_err(|_| Failure::Record)?
+                != Some(sorveth_note::Revision {
+                    generation: 1,
+                    text: SECOND_DRAFT,
+                })
+            {
+                return Err(Failure::Record);
+            }
+            let next = sorveth_note::plan_document_save(second, &slots, SECOND_TEXT)
+                .map_err(|_| Failure::Record)?;
+            disk.write(second, &next)?;
+            crate::serial::write_line("SORVETH NOTE DISK: second pair write flushed");
+        }
+        Some(r) if r.generation == 2 && r.text == SECOND_TEXT => {
+            crate::serial::write_line("SORVETH NOTE DISK: second pair recovered");
+        }
+        Some(_) => return Err(Failure::Record),
+    }
+    let reread = disk.read_pair(second)?;
+    if disk.read_pair(DocumentId::First)? != primary
+        || sorveth_note::open_document(second, &reread).map_err(|_| Failure::Record)?
+            != Some(sorveth_note::Revision {
+                generation: 2,
+                text: SECOND_TEXT,
+            })
+        || sorveth_note::open_document(DocumentId::First, &reread)
+            != Err(sorveth_note::Error::Incompatible)
+        || sorveth_note::open_document(second, &primary) != Err(sorveth_note::Error::Incompatible)
+    {
+        return Err(Failure::Record);
+    }
+    crate::serial::write_line("SORVETH NOTE DISK: document pairs isolated");
     Ok(())
 }
 
@@ -231,7 +290,7 @@ pub(crate) fn open_document(
         return Err(());
     }
     let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
-    let slots = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
+    let slots = unsafe { disk.read_pair(DocumentId::First) }.map_err(|_| ())?;
     let revision = sorveth_note::open(&slots).map_err(|_| ())?;
     crate::note_editor::Document::from_revision(revision)
 }
@@ -247,7 +306,7 @@ pub(crate) fn save_document(
         return Err(());
     }
     let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
-    let slots = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
+    let slots = unsafe { disk.read_pair(DocumentId::First) }.map_err(|_| ())?;
     let generation = sorveth_note::open(&slots)
         .map_err(|_| ())?
         .map_or(0, |r| r.generation);
@@ -255,8 +314,8 @@ pub(crate) fn save_document(
         return Err(());
     }
     let plan = sorveth_note::plan_save(&slots, doc.text()).map_err(|_| ())?;
-    unsafe { disk.write(&plan) }.map_err(|_| ())?;
-    let reread = unsafe { [disk.read(0).map_err(|_| ())?, disk.read(1).map_err(|_| ())?] };
+    unsafe { disk.write(DocumentId::First, &plan) }.map_err(|_| ())?;
+    let reread = unsafe { disk.read_pair(DocumentId::First) }.map_err(|_| ())?;
     let expected = generation.checked_add(1).ok_or(())?;
     if sorveth_note::open(&reread).map_err(|_| ())?
         != Some(sorveth_note::Revision {
