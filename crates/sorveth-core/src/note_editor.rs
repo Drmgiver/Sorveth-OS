@@ -1,6 +1,6 @@
 //! First editor document model, intentionally small ASCII until native text
 //! input and Unicode rendering exist. The disk record itself supports UTF-8.
-use sorveth_note::Revision;
+use sorveth_note::{DocumentId, Revision};
 
 pub(crate) const CAPACITY: usize = 72;
 pub(crate) const MAILBOX_SIZE: usize = 4 + CAPACITY;
@@ -81,6 +81,7 @@ fn storage_request_is_exact_and_carries_no_payload() {
 
 /// Last validated app snapshot, also carrying host-side save metadata.
 pub(crate) struct Document {
+    id: DocumentId,
     bytes: [u8; CAPACITY],
     len: usize,
     generation: u32,
@@ -89,7 +90,10 @@ pub(crate) struct Document {
 }
 
 impl Document {
-    pub(crate) fn from_revision(revision: Option<Revision<'_>>) -> Result<Self, ()> {
+    pub(crate) fn from_revision(
+        id: DocumentId,
+        revision: Option<Revision<'_>>,
+    ) -> Result<Self, ()> {
         let (text, generation) = revision.map_or(("", 0), |r| (r.text, r.generation));
         if text.len() > CAPACITY || !text.bytes().all(supported) {
             // Never turn an unsupported saved note into an empty draft.
@@ -98,12 +102,33 @@ impl Document {
         let mut bytes = [0; CAPACITY];
         bytes[..text.len()].copy_from_slice(text.as_bytes());
         Ok(Self {
+            id,
             bytes,
             len: text.len(),
             generation,
             saved_bytes: bytes,
             saved_len: text.len(),
         })
+    }
+
+    pub(crate) fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    /// Check the committed baseline, not the working draft, including the
+    /// selected identity. Equal generations on different documents or
+    /// records cannot authorize a write.
+    pub(crate) fn matches_revision(&self, id: DocumentId, revision: Option<Revision<'_>>) -> bool {
+        if id != self.id {
+            return false;
+        }
+        match revision {
+            None => self.generation == 0,
+            Some(r) => {
+                self.generation == r.generation
+                    && r.text.as_bytes() == &self.saved_bytes[..self.saved_len]
+            }
+        }
     }
 
     pub(crate) fn text(&self) -> &str {
@@ -237,11 +262,57 @@ mod tests {
     }
 
     #[test]
-    fn only_load_carries_draft_and_acknowledgment_is_exact() {
-        let doc = Document::from_revision(Some(Revision {
+    fn committed_identity_and_baseline_are_checked_before_saving() {
+        let first = DocumentId::First;
+        let second = DocumentId::Second;
+        let revision = Revision {
             generation: 3,
-            text: "NOTE 27",
-        }))
+            text: "AB",
+        };
+        let mut doc = Document::from_revision(second, Some(revision)).unwrap();
+        assert_eq!(doc.id(), second);
+        assert!(doc.matches_revision(second, Some(revision)));
+        assert!(!doc.matches_revision(first, Some(revision)));
+        assert!(!doc.matches_revision(
+            second,
+            Some(Revision {
+                generation: 3,
+                text: "AC"
+            })
+        ));
+        assert!(!doc.matches_revision(second, None));
+        doc.accept(Event::Append(b'X'), &result(1, b"ABX")).unwrap();
+        assert!(doc.matches_revision(second, Some(revision)));
+        assert!(!doc.matches_revision(
+            second,
+            Some(Revision {
+                generation: 3,
+                text: "ABX"
+            })
+        ));
+        assert!(doc.saved(4));
+        assert!(!doc.matches_revision(second, Some(revision)));
+        assert!(doc.matches_revision(
+            second,
+            Some(Revision {
+                generation: 4,
+                text: "ABX"
+            })
+        ));
+        let blank = Document::from_revision(first, None).unwrap();
+        assert!(blank.matches_revision(first, None));
+        assert!(!blank.matches_revision(second, None));
+    }
+
+    #[test]
+    fn only_load_carries_draft_and_acknowledgment_is_exact() {
+        let doc = Document::from_revision(
+            DocumentId::First,
+            Some(Revision {
+                generation: 3,
+                text: "NOTE 27",
+            }),
+        )
         .unwrap();
         let input = doc.load_mailbox();
         assert_eq!(&input[..11], b"\x01\x06\x00\x07NOTE 27");
@@ -262,7 +333,7 @@ mod tests {
 
     #[test]
     fn bounded_document_and_save_generation() {
-        let mut doc = Document::from_revision(None).unwrap();
+        let mut doc = Document::from_revision(DocumentId::First, None).unwrap();
         assert!(!doc.dirty());
         assert_eq!(
             doc.accept(Event::Backspace, &result(2, b"")),
@@ -302,19 +373,25 @@ mod tests {
         );
         assert!(doc.saved(2));
         assert_eq!(doc.text().len(), CAPACITY);
-        assert!(Document::from_revision(Some(Revision {
-            generation: 2,
-            text: "unsupported"
-        }))
+        assert!(Document::from_revision(
+            DocumentId::First,
+            Some(Revision {
+                generation: 2,
+                text: "unsupported"
+            })
+        )
         .is_err());
     }
 
     #[test]
     fn dirty_tracks_exact_committed_revision_not_edit_history() {
-        let mut doc = Document::from_revision(Some(Revision {
-            generation: 5,
-            text: "AB",
-        }))
+        let mut doc = Document::from_revision(
+            DocumentId::First,
+            Some(Revision {
+                generation: 5,
+                text: "AB",
+            }),
+        )
         .unwrap();
         assert_eq!(
             doc.accept(Event::Backspace, &result(1, b"A")),
@@ -357,7 +434,7 @@ mod tests {
         );
         assert!(!doc.dirty());
 
-        let mut blank = Document::from_revision(None).unwrap();
+        let mut blank = Document::from_revision(DocumentId::First, None).unwrap();
         assert_eq!(
             blank.accept(Event::Append(b'Z'), &result(1, b"Z")),
             Ok(EditResult::Changed)
@@ -373,10 +450,13 @@ mod tests {
 
     #[test]
     fn malformed_client_frames_are_atomic_refusals() {
-        let mut doc = Document::from_revision(Some(Revision {
-            generation: 7,
-            text: "ABC",
-        }))
+        let mut doc = Document::from_revision(
+            DocumentId::First,
+            Some(Revision {
+                generation: 7,
+                text: "ABC",
+            }),
+        )
         .unwrap();
         let event = Event::Append(b'D');
         let valid = result(1, b"ABCD");

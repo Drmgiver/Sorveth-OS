@@ -12,6 +12,7 @@ spec=importlib.util.spec_from_file_location("space_test",Path(__file__).with_nam
 space=importlib.util.module_from_spec(spec);spec.loader.exec_module(space)
 EXPECTED="NOTE 27"
 GLYPHS={
+    "L":[16,16,16,16,16,16,31],"1":[4,12,4,4,4,4,14],
     "N":[17,25,21,19,17,17,17],"O":[14,17,17,17,17,17,14],
     "T":[31,4,4,4,4,4,4],"E":[31,16,16,30,16,16,31],
     "A":[14,17,17,31,17,17,17],"C":[14,17,16,16,16,17,14],
@@ -31,6 +32,18 @@ def check_text(path,expected):
                     for dx in range(2):
                         at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
                         assert int.from_bytes(data[at:at+3],"big")==color,(i,ch,row,col)
+def check_document(path,identity):
+    w,h,data=space.read_ppm(path)
+    x,y=w//4+34,h//8+24+36
+    for i,ch in enumerate("LOCAL NOTE "+str(identity)):
+        for row,mask in enumerate(GLYPHS[ch]):
+            for col in range(6):
+                color=0x49dfc2 if col<5 and mask & (1<<(4-col)) else 0x121e2f
+                for dy in range(2):
+                    for dx in range(2):
+                        at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
+                        assert int.from_bytes(data[at:at+3],"big")==color,(identity,i,ch,row,col)
+
 def check_status(path,expected):
     w,h,data=space.read_ppm(path)
     x,y=w//4+34,h//8+24+h//2-16
@@ -62,14 +75,56 @@ def main(folder,mode):
                 cmd("human-monitor-command",{"command-line":f"sendkey {name} 100"})
                 if mark:wait(mark,offset)
                 time.sleep(.20)
-            def capture(name,text,status=None):
+            def capture(name,text,status=None,identity=1):
                 path=folder/(name+".ppm")
                 cmd("screendump",{"filename":str(path)})
                 check_text(path,text)
+                check_document(path,identity)
                 if status is not None:check_status(path,status)
                 space.save_png(path,folder/(name+".png"))
             cmd("qmp_capabilities")
             wait("SORVETH SPACE PROBE: ready")
+            if mode in ("multi","multi-restart"):
+                close="SORVETH SPACE PROBE: studio resources"
+                mark="SORVETH NOTE CLIENT: linked edit accepted"
+                def open_note(keyname,identity,recovered,name,text):
+                    key(keyname,"SORVETH NOTE EDITOR: recovered" if recovered else "SORVETH NOTE EDITOR: blank")
+                    capture(name,text,identity=identity)
+                open_note("n",1,True,"primary-original",EXPECTED)
+                if mode=="multi":
+                    key("f5","SORVETH NOTE EDITOR: document switch refused")
+                    capture("primary-clean-switch-refused",EXPECTED)
+                    key("x",mark)
+                    key("f5","SORVETH NOTE EDITOR: document switch refused")
+                    capture("primary-dirty-switch-refused",EXPECTED+"X")
+                    key("backspace",mark)
+                    capture("primary-restored",EXPECTED,"NO CHANGES")
+                key("esc",close)
+                second="NOTE 2"
+                open_note("f5",2,mode=="multi-restart","secondary-opened",second if mode=="multi-restart" else "")
+                if mode=="multi":
+                    for ch in second:key("spc" if ch==" " else ch.lower(),mark)
+                    capture("secondary-typed",second,"UNSAVED",2)
+                    key("f2","SORVETH NOTE EDITOR: saved and verified")
+                    capture("secondary-saved",second,identity=2)
+                key("esc",close)
+                open_note("n",1,True,"primary-after-secondary",EXPECTED)
+                key("esc",close)
+                open_note("f5",2,True,"secondary-reopened",second)
+                key("esc",close)
+                markers=log.read_text(errors="replace")
+                assert re.findall(r"SORVETH NOTE EDITOR: selected (first|second)",markers)==["first","second","first","second"]
+                assert markers.count("SORVETH NOTE SERVICE: open authorized")==4
+                assert markers.count("SORVETH NOTE SERVICE: save authorized")==int(mode=="multi")
+                assert markers.count("SORVETH NOTE SERVICE: reload authorized")==0
+                assert markers.count("SORVETH NOTE EDITOR: document switch refused")==2*int(mode=="multi")
+                assert markers.count("SORVETH NOTE CLIENT: draft loaded")==4
+                events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
+                expected=[1,2,3,4]+list(range(1,10))+[1,2,1,2] if mode=="multi" else [1,2]*4
+                assert [int(event,16) for event in events]==expected,events
+                assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*4
+                cmd("quit")
+                return
             if mode=="wrong":
                 key("n","SORVETH NOTE EDITOR: storage refused")
             else:

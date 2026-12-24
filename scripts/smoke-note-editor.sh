@@ -39,7 +39,7 @@ cleanup() {
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
     mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor"
-    for run in first restart control wrong; do
+    for run in first restart control wrong multi multi-restart; do
       [[ -d "$TMP/$run" ]] || continue
       mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor/$run"
       find "$TMP/$run" -maxdepth 1 -type f \( -name '*.log' -o -name '*.png' -o -name '*.ppm' \) \
@@ -102,4 +102,27 @@ sha256sum -c "$TMP/blank.sha"
 sha256sum "$TMP/wrong.img" > "$TMP/wrong.sha"
 boot wrong "$TMP/wrong.img" SVNOTE-WRONG-DEVICE
 sha256sum -c "$TMP/wrong.sha"
+# Preserve the original single-document acceptance, then test the new
+# UI selection on the same committed primary record in a separate run.
+cp "$TMP/data.img" "$TMP/multi-before.img"
+boot multi "$TMP/data.img" SVNOTE-VM-DATA-ONLY
+python3 - "$TMP/multi-before.img" "$TMP/data.img" <<'PYVERIFY'
+import pathlib, struct, sys, zlib
+before, disk = [pathlib.Path(p).read_bytes() for p in sys.argv[1:]]
+assert len(disk) == len(before) == 2 * 1024 * 1024
+assert disk[:1024] == before[:1024]
+assert not any(before[1024:])
+slot = bytearray(disk[1024:1536])
+assert slot[:8] == b"SVNOT2\r\n"
+version, length, generation, checksum = struct.unpack_from("<HHII", slot, 8)
+assert (version, generation) == (1, 1)
+assert slot[20:20+length] == b"NOTE 2"
+assert not any(slot[20+length:]) and not any(disk[1536:])
+slot[16:20] = b"\0" * 4
+assert zlib.crc32(slot) == checksum
+PYVERIFY
+sha256sum "$TMP/data.img" > "$TMP/multi.sha"
+boot multi-restart "$TMP/data.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/multi.sha"
 echo "Native note editor keyboard edit, save, reopen and fresh boot passed"
+echo "Native two-document selection and isolated persistence passed"

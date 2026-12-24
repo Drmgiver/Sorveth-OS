@@ -283,16 +283,14 @@ pub(crate) fn open_document(
     permit: crate::process_roots::NoteStoragePermit,
 ) -> Result<crate::note_editor::Document, ()> {
     use crate::note_editor::StorageIntent;
-    if !matches!(
-        permit.into_intent(),
-        StorageIntent::Open | StorageIntent::Reload
-    ) {
+    let (intent, document) = permit.into_scope();
+    if !matches!(intent, StorageIntent::Open | StorageIntent::Reload) {
         return Err(());
     }
     let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
-    let slots = unsafe { disk.read_pair(DocumentId::First) }.map_err(|_| ())?;
-    let revision = sorveth_note::open(&slots).map_err(|_| ())?;
-    crate::note_editor::Document::from_revision(revision)
+    let slots = unsafe { disk.read_pair(document) }.map_err(|_| ())?;
+    let revision = sorveth_note::open_document(document, &slots).map_err(|_| ())?;
+    crate::note_editor::Document::from_revision(document, revision)
 }
 
 /// Serialize the single editor's save on the guarded disk. Refuse an
@@ -302,22 +300,22 @@ pub(crate) fn save_document(
     permit: crate::process_roots::NoteStoragePermit,
     doc: &crate::note_editor::Document,
 ) -> Result<u32, ()> {
-    if permit.into_intent() != crate::note_editor::StorageIntent::Save {
+    let (intent, document) = permit.into_scope();
+    if intent != crate::note_editor::StorageIntent::Save || doc.id() != document {
         return Err(());
     }
     let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
-    let slots = unsafe { disk.read_pair(DocumentId::First) }.map_err(|_| ())?;
-    let generation = sorveth_note::open(&slots)
-        .map_err(|_| ())?
-        .map_or(0, |r| r.generation);
-    if generation != doc.generation() {
+    let slots = unsafe { disk.read_pair(document) }.map_err(|_| ())?;
+    let revision = sorveth_note::open_document(document, &slots).map_err(|_| ())?;
+    if !doc.matches_revision(document, revision) {
         return Err(());
     }
-    let plan = sorveth_note::plan_save(&slots, doc.text()).map_err(|_| ())?;
-    unsafe { disk.write(DocumentId::First, &plan) }.map_err(|_| ())?;
-    let reread = unsafe { disk.read_pair(DocumentId::First) }.map_err(|_| ())?;
+    let generation = doc.generation();
+    let plan = sorveth_note::plan_document_save(document, &slots, doc.text()).map_err(|_| ())?;
+    unsafe { disk.write(document, &plan) }.map_err(|_| ())?;
+    let reread = unsafe { disk.read_pair(document) }.map_err(|_| ())?;
     let expected = generation.checked_add(1).ok_or(())?;
-    if sorveth_note::open(&reread).map_err(|_| ())?
+    if sorveth_note::open_document(document, &reread).map_err(|_| ())?
         != Some(sorveth_note::Revision {
             generation: expected,
             text: doc.text(),

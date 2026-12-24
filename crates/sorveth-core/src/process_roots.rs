@@ -4066,13 +4066,14 @@ pub(crate) unsafe fn run_space_board(previous: Option<u8>) -> Option<crate::spac
 /// One Notes window keeps one address space with an app-private draft and counter.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
 pub(crate) struct NoteSession {
+    document: sorveth_note::DocumentId,
     image: LinkedImage,
     completed: u64,
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
 impl NoteSession {
-    pub(crate) fn start() -> Option<Self> {
+    pub(crate) fn start(document: sorveth_note::DocumentId) -> Option<Self> {
         let image = load_linked_image(
             include_bytes!(concat!(env!("OUT_DIR"), "/space-note.elf")),
             Some((&[0; 76], 76)),
@@ -4080,6 +4081,7 @@ impl NoteSession {
         )?;
         crate::serial::write_line("SORVETH NOTE SESSION: created");
         Some(Self {
+            document,
             image,
             completed: 0,
         })
@@ -4092,6 +4094,9 @@ impl NoteSession {
     }
 
     pub(crate) fn load_draft(&mut self, doc: &crate::note_editor::Document) -> Result<(), ()> {
+        if doc.id() != self.document {
+            return Err(());
+        }
         let frame = self.dispatch(&doc.load_mailbox()).ok_or(())?;
         if !doc.accepts_load(&frame) {
             return Err(());
@@ -4140,18 +4145,24 @@ impl NoteSession {
 /// Single-use receipt from the private mailbox of the scheduler-selected
 /// bundled Notes process. No caller-supplied task ID or reusable token.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
-pub(crate) struct NoteStoragePermit(crate::note_editor::StorageIntent);
+pub(crate) struct NoteStoragePermit {
+    intent: crate::note_editor::StorageIntent,
+    document: sorveth_note::DocumentId,
+}
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
 impl NoteStoragePermit {
-    pub(crate) fn into_intent(self) -> crate::note_editor::StorageIntent {
-        self.0
+    pub(crate) fn into_scope(
+        self,
+    ) -> (crate::note_editor::StorageIntent, sorveth_note::DocumentId) {
+        (self.intent, self.document)
     }
 }
 
 /// Mint a permit only after the scheduled process returned the exact UI
 /// intent and execution returned to the audited kernel root. This is a
-/// synchronous single-document prototype, not a general storage syscall.
+/// synchronous bounded prototype, not a general storage syscall. Document
+/// identity comes from the trusted session and never from the client frame.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
 pub(crate) fn request_note_storage(
     session: &mut NoteSession,
@@ -4169,5 +4180,8 @@ pub(crate) fn request_note_storage(
         crate::note_editor::StorageIntent::Save => "SORVETH NOTE SERVICE: save authorized",
         crate::note_editor::StorageIntent::Reload => "SORVETH NOTE SERVICE: reload authorized",
     });
-    Ok(NoteStoragePermit(intent))
+    Ok(NoteStoragePermit {
+        intent,
+        document: session.document,
+    })
 }
