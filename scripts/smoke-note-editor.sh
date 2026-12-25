@@ -39,7 +39,7 @@ cleanup() {
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
     mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor"
-    for run in first restart control wrong multi multi-restart; do
+    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart; do
       [[ -d "$TMP/$run" ]] || continue
       mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor/$run"
       find "$TMP/$run" -maxdepth 1 -type f \( -name '*.log' -o -name '*.png' -o -name '*.ppm' \) \
@@ -124,5 +124,19 @@ PYVERIFY
 sha256sum "$TMP/data.img" > "$TMP/multi.sha"
 boot multi-restart "$TMP/data.img" SVNOTE-VM-DATA-ONLY
 sha256sum -c "$TMP/multi.sha"
+# Both generation-one records are now committed. Revise one document per
+# fresh process, verify exact sector contents after each, then read both in a
+# final read-only fresh process. Each transition must preserve the other pair,
+# the previous committed slot and every byte outside the authorized sector.
+cp "$TMP/data.img" "$TMP/revise-first-before.img"
+boot revise-first "$TMP/data.img" SVNOTE-VM-DATA-ONLY
+python3 scripts/check-note-revision.py first "$TMP/revise-first-before.img" "$TMP/data.img"
+cp "$TMP/data.img" "$TMP/revise-second-before.img"
+boot revise-second "$TMP/data.img" SVNOTE-VM-DATA-ONLY
+python3 scripts/check-note-revision.py second "$TMP/revise-second-before.img" "$TMP/data.img"
+sha256sum "$TMP/data.img" > "$TMP/revisions.sha"
+boot revisions-restart "$TMP/data.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/revisions.sha"
 echo "Native note editor keyboard edit, save, reopen and fresh boot passed"
 echo "Native two-document selection and isolated persistence passed"
+echo "Native independent second revisions and read-only recovery passed"

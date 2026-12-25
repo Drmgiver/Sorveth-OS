@@ -125,6 +125,64 @@ def main(folder,mode):
                 assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*4
                 cmd("quit")
                 return
+            if mode in ("revise-first","revise-second","revisions-restart"):
+                close="SORVETH SPACE PROBE: studio resources"
+                mark="SORVETH NOTE CLIENT: linked edit accepted"
+
+                def reopen(identity,name,text):
+                    key("n" if identity==1 else "f5","SORVETH NOTE EDITOR: recovered")
+                    capture(name,text,identity=identity)
+
+                original={1:EXPECTED,2:"NOTE 2"}
+                revised={1:EXPECTED+"A",2:"NOTE 2D"}
+                if mode=="revisions-restart":
+                    selections=[1,2]
+                    for identity in selections:
+                        reopen(identity,f"recovered-{identity}",revised[identity])
+                        key("esc",close)
+                    saves=reloads=0
+                    events_expected=[1,2]*2
+                else:
+                    identity=1 if mode=="revise-first" else 2
+                    other=3-identity
+                    selections=[identity,other,identity]
+                    other_text=original[other] if identity==1 else revised[other]
+                    reopen(identity,"before-edit",original[identity])
+                    key("x",mark)
+                    capture("dirty-before-reload",original[identity]+"X","UNSAVED",identity)
+                    key("f3","SORVETH NOTE CLIENT: draft loaded")
+                    capture("discarded-draft",original[identity],identity=identity)
+                    key("a" if identity==1 else "d",mark)
+                    capture("typed-revision",revised[identity],"UNSAVED",identity)
+                    key("f2","SORVETH NOTE EDITOR: saved and verified")
+                    capture("saved-revision",revised[identity],identity=identity)
+                    key("f2","SORVETH NOTE EDITOR: unchanged save skipped")
+                    capture("unchanged-save",revised[identity],"NO CHANGES",identity)
+                    # Reload the newly committed generation before closing.
+                    key("f3","SORVETH NOTE CLIENT: draft loaded")
+                    capture("reloaded-revision",revised[identity],identity=identity)
+                    key("esc",close)
+                    reopen(other,"other-unchanged",other_text)
+                    key("esc",close)
+                    reopen(identity,"reopened-revision",revised[identity])
+                    key("esc",close)
+                    saves,reloads=1,2
+                    events_expected=list(range(1,10))+[1,2]*2
+                markers=log.read_text(errors="replace")
+                identities={1:"first",2:"second"}
+                assert re.findall(r"SORVETH NOTE EDITOR: selected (first|second)",markers)==[identities[i] for i in selections]
+                for intent,count in (("open",len(selections)),("save",saves),("reload",reloads)):
+                    assert markers.count(f"SORVETH NOTE SERVICE: {intent} authorized")==count
+                assert markers.count("SORVETH NOTE EDITOR: saved and verified")==saves
+                assert markers.count("SORVETH NOTE EDITOR: unchanged save skipped")==saves
+                assert markers.count("SORVETH NOTE CLIENT: draft loaded")==len(selections)+reloads
+                assert markers.count(mark)==2*saves
+                assert "SORVETH NOTE EDITOR: document switch refused" not in markers
+                events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
+                assert [int(event,16) for event in events]==events_expected,events
+                assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*len(selections)
+                cmd("quit")
+                return
             if mode=="wrong":
                 key("n","SORVETH NOTE EDITOR: storage refused")
             else:
