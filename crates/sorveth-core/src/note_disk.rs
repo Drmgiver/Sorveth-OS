@@ -91,6 +91,21 @@ fn identify_ok(words: &[u16; 256]) -> bool {
         && !long_sector
 }
 
+// Sector identity is derived only from a bounded pair-local mapping.
+#[derive(Clone, Copy)]
+enum FixtureSector {
+    Content(DocumentId, usize),
+    Name(DocumentId, usize),
+}
+impl FixtureSector {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::Content(id, index) => id.sector(index),
+            Self::Name(id, index) => sorveth_note::names::sector(id, index),
+        }
+    }
+}
+
 struct Disk;
 
 impl Disk {
@@ -122,10 +137,8 @@ impl Disk {
         Ok(Self)
     }
 
-    unsafe fn select(&self, slot: usize) -> Result<(), Failure> {
-        if slot >= 4 {
-            return Err(Failure::Unsupported);
-        }
+    unsafe fn select(&self, sector: FixtureSector) -> Result<(), Failure> {
+        let slot = sector.index().ok_or(Failure::Unsupported)?;
         wait(false)?;
         out8(BASE + 6, 0xe0);
         delay();
@@ -137,7 +150,7 @@ impl Disk {
         Ok(())
     }
 
-    unsafe fn read(&self, slot: usize) -> Result<Slot, Failure> {
+    unsafe fn read(&self, slot: FixtureSector) -> Result<Slot, Failure> {
         self.select(slot)?;
         out8(BASE + 7, 0x20);
         delay();
@@ -153,8 +166,8 @@ impl Disk {
 
     unsafe fn read_pair(&self, document: DocumentId) -> Result<[Slot; 2], Failure> {
         Ok([
-            self.read(document.sector(0).ok_or(Failure::Unsupported)?)?,
-            self.read(document.sector(1).ok_or(Failure::Unsupported)?)?,
+            self.read(FixtureSector::Content(document, 0))?,
+            self.read(FixtureSector::Content(document, 1))?,
         ])
     }
 
@@ -163,12 +176,31 @@ impl Disk {
         document: DocumentId,
         plan: &sorveth_note::Write,
     ) -> Result<(), Failure> {
-        let sector = document.sector(plan.index).ok_or(Failure::Unsupported)?;
+        self.write_sector(FixtureSector::Content(document, plan.index), &plan.bytes)
+    }
+
+    unsafe fn read_names(&self, document: DocumentId) -> Result<[Slot; 2], Failure> {
+        Ok([
+            self.read(FixtureSector::Name(document, 0))?,
+            self.read(FixtureSector::Name(document, 1))?,
+        ])
+    }
+
+    #[cfg(feature = "qemu-note-names")]
+    unsafe fn write_name(
+        &self,
+        document: DocumentId,
+        plan: &sorveth_note::Write,
+    ) -> Result<(), Failure> {
+        self.write_sector(FixtureSector::Name(document, plan.index), &plan.bytes)
+    }
+
+    unsafe fn write_sector(&self, sector: FixtureSector, bytes: &Slot) -> Result<(), Failure> {
         self.select(sector)?;
         out8(BASE + 7, 0x30);
         delay();
         wait(true)?;
-        for chunk in plan.bytes.chunks_exact(2) {
+        for chunk in bytes.chunks_exact(2) {
             out16(BASE, u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         delay();
@@ -176,7 +208,7 @@ impl Disk {
         out8(BASE + 7, 0xe7); // flush before any success marker
         delay();
         wait(false)?;
-        if self.read(sector)? != plan.bytes {
+        if &self.read(sector)? != bytes {
             return Err(Failure::Record);
         }
         Ok(())
@@ -277,6 +309,110 @@ pub(crate) fn probe() -> ! {
     crate::halt_forever()
 }
 
+/// Privileged disposable fixture only. The M3-Q editor's already committed
+/// note bodies are the prerequisite; no client rename operation is exposed.
+#[cfg(feature = "qemu-note-names")]
+unsafe fn check_names() -> Result<(), Failure> {
+    use sorveth_note::{names, Revision};
+    let disk = Disk::bind()?;
+    let first = DocumentId::First;
+    let second = DocumentId::Second;
+    let primary = disk.read_pair(first)?;
+    let secondary = disk.read_pair(second)?;
+    let names_first = disk.read_names(first)?;
+    let names_second = disk.read_names(second)?;
+    let custom = names::Name::new("DATA NOTES").ok_or(Failure::Record)?;
+    let first_before = names::open(first, &names_first).map_err(|_| Failure::Record)?;
+    if sorveth_note::open_document(first, &primary).map_err(|_| Failure::Record)?
+        != Some(Revision {
+            generation: 2,
+            text: "NOTE 27A",
+        })
+        || sorveth_note::open_document(second, &secondary).map_err(|_| Failure::Record)?
+            != Some(Revision {
+                generation: 2,
+                text: "NOTE 2D",
+            })
+        || names::open(second, &names_second)
+            .map_err(|_| Failure::Record)?
+            .is_some()
+    {
+        return Err(Failure::Record);
+    }
+    match first_before {
+        None => {
+            if names::label(first, Ok(None)).name != names::Name::fallback(first)
+                || names::label(second, Ok(None)).name != names::Name::fallback(second)
+            {
+                return Err(Failure::Record);
+            }
+            crate::serial::write_line("SORVETH NAME DISK: legacy fallback names");
+            let plan = names::plan_save(first, &names_first, custom)
+                .map_err(|_| Failure::Record)?
+                .ok_or(Failure::Record)?;
+            disk.write_name(first, &plan)?;
+            crate::serial::write_line("SORVETH NAME DISK: rename flushed and reread");
+        }
+        Some(r)
+            if r == (names::Revision {
+                generation: 1,
+                name: custom,
+            }) =>
+        {
+            crate::serial::write_line("SORVETH NAME DISK: recovered authoritative name");
+        }
+        _ => return Err(Failure::Record),
+    }
+    let reread = disk.read_names(first)?;
+    let first_label = names::label(first, names::open(first, &reread));
+    let second_label = names::label(second, names::open(second, &disk.read_names(second)?));
+    if disk.read_pair(first)? != primary
+        || disk.read_pair(second)? != secondary
+        || disk.read_names(second)? != names_second
+        || names::open(first, &reread)
+            != Ok(Some(names::Revision {
+                generation: 1,
+                name: custom,
+            }))
+        || first_label
+            != (names::Label {
+                id: first,
+                name: custom,
+                state: names::NameState::Named,
+            })
+        || second_label
+            != (names::Label {
+                id: second,
+                name: names::Name::fallback(second),
+                state: names::NameState::Legacy,
+            })
+        || names::plan_save(first, &reread, custom) != Ok(None)
+    {
+        return Err(Failure::Record);
+    }
+    crate::serial::write_line(
+        "SORVETH NAME DISK: rebuilt labels preserve stable ids and exact revisions",
+    );
+    Ok(())
+}
+
+#[cfg(feature = "qemu-note-names")]
+pub(crate) fn names_probe() -> ! {
+    let code = match unsafe { check_names() } {
+        Ok(()) => 0x10u8,
+        Err(Failure::WrongDevice) => {
+            crate::serial::write_line("SORVETH NAME DISK: refused wrong device");
+            0x11
+        }
+        Err(_) => {
+            crate::serial::write_line("SORVETH NAME DISK: rejected metadata or note state");
+            0x12
+        }
+    };
+    unsafe { out8(0xf4, code) };
+    crate::halt_forever()
+}
+
 /// Read exactly the two guarded slots into a bounded editor document.
 #[cfg(feature = "qemu-note-editor")]
 pub(crate) fn open_document(
@@ -290,7 +426,25 @@ pub(crate) fn open_document(
     let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
     let slots = unsafe { disk.read_pair(document) }.map_err(|_| ())?;
     let revision = sorveth_note::open_document(document, &slots).map_err(|_| ())?;
-    crate::note_editor::Document::from_revision(document, revision)
+    // Name access is confined to this same Open/Reload permit's identity.
+    // A failed metadata read cannot hide or replace the validated body.
+    use sorveth_note::names;
+    let name_result = unsafe { disk.read_names(document) }
+        .map_err(|_| sorveth_note::Error::NoIntactCopy)
+        .and_then(|slots| names::open(document, &slots));
+    let label = names::label(document, name_result);
+    match label.state {
+        names::NameState::Named => {
+            crate::serial::write_line("SORVETH NOTE NAME: authoritative label")
+        }
+        names::NameState::Invalid => {
+            crate::serial::write_line("SORVETH NOTE NAME: invalid metadata, fallback")
+        }
+        names::NameState::Legacy => {}
+    }
+    let mut doc = crate::note_editor::Document::from_revision(document, revision)?;
+    doc.set_label(label)?;
+    Ok(doc)
 }
 
 /// Serialize the single editor's save on the guarded disk. Refuse an

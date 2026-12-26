@@ -82,6 +82,7 @@ fn storage_request_is_exact_and_carries_no_payload() {
 /// Last validated app snapshot, also carrying host-side save metadata.
 pub(crate) struct Document {
     id: DocumentId,
+    label: sorveth_note::names::Label,
     bytes: [u8; CAPACITY],
     len: usize,
     generation: u32,
@@ -103,6 +104,7 @@ impl Document {
         bytes[..text.len()].copy_from_slice(text.as_bytes());
         Ok(Self {
             id,
+            label: sorveth_note::names::label(id, Ok(None)),
             bytes,
             len: text.len(),
             generation,
@@ -113,6 +115,18 @@ impl Document {
 
     pub(crate) fn id(&self) -> DocumentId {
         self.id
+    }
+
+    pub(crate) fn set_label(&mut self, label: sorveth_note::names::Label) -> Result<(), ()> {
+        if label.id != self.id {
+            return Err(());
+        }
+        self.label = label;
+        Ok(())
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        self.label.name.as_str()
     }
 
     /// Check the committed baseline, not the working draft, including the
@@ -259,6 +273,41 @@ mod tests {
         frame[..3].copy_from_slice(&[1, status, text.len() as u8]);
         frame[4..4 + text.len()].copy_from_slice(text);
         frame
+    }
+
+    #[test]
+    fn name_is_scoped_and_never_changes_the_content_revision() {
+        use sorveth_note::names::{self, Name, NameState};
+        let first = DocumentId::First;
+        let second = DocumentId::Second;
+        let revision = Revision {
+            generation: 2,
+            text: "NOTE 27A",
+        };
+        let mut doc = Document::from_revision(first, Some(revision)).unwrap();
+        assert_eq!(doc.label(), "LOCAL NOTE 1");
+        let custom = Name::new("DATA NOTES").unwrap();
+        let name_revision = names::Revision {
+            generation: 1,
+            name: custom,
+        };
+        assert!(doc
+            .set_label(names::label(second, Ok(Some(name_revision))))
+            .is_err());
+        assert_eq!(doc.label(), "LOCAL NOTE 1");
+        doc.set_label(names::label(first, Ok(Some(name_revision))))
+            .unwrap();
+        assert_eq!(doc.label(), "DATA NOTES");
+        assert_eq!(doc.text(), revision.text);
+        assert_eq!(doc.generation(), 2);
+        assert!(doc.matches_revision(first, Some(revision)));
+        assert!(!doc.dirty());
+        let invalid = names::label(first, Err(sorveth_note::Error::Incompatible));
+        assert_eq!(invalid.state, NameState::Invalid);
+        doc.set_label(invalid).unwrap();
+        assert_eq!(doc.label(), "LOCAL NOTE 1");
+        assert_eq!(doc.text(), revision.text);
+        assert!(!doc.dirty());
     }
 
     #[test]

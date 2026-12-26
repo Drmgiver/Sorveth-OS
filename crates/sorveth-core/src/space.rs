@@ -301,16 +301,7 @@ impl Scene {
             );
             #[cfg(feature = "qemu-note-editor")]
             if let (0, 0, Some(note)) = (self.active, id, &self.note) {
-                surface.text(
-                    x + 14,
-                    y + 36,
-                    match note.id() {
-                        DocumentId::First => "LOCAL NOTE 1",
-                        DocumentId::Second => "LOCAL NOTE 2",
-                    },
-                    2,
-                    FOCUSED,
-                );
+                surface.text(x + 14, y + 36, note.label(), 2, FOCUSED);
                 for (line, bytes) in note.text().as_bytes().chunks(18).enumerate() {
                     if let Ok(text) = core::str::from_utf8(bytes) {
                         surface.text(x + 14, y + 57 + line as u32 * 16, text, 2, TEXT);

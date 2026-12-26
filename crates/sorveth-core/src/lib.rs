@@ -15,7 +15,11 @@ mod isolation;
 mod monitor;
 #[cfg(all(
     target_arch = "x86_64",
-    any(feature = "qemu-note-disk", feature = "qemu-note-editor")
+    any(
+        feature = "qemu-note-disk",
+        feature = "qemu-note-editor",
+        feature = "qemu-note-names"
+    )
 ))]
 mod note_disk;
 #[cfg(feature = "qemu-note-editor")]
@@ -376,7 +380,16 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     // monitor execute on Sorveth's own statically retained kernel stack.
     #[cfg(all(target_arch = "x86_64", feature = "qemu-note-disk"))]
     note_disk::probe();
-    #[cfg(not(all(target_arch = "x86_64", feature = "qemu-note-disk")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        feature = "qemu-note-names",
+        not(feature = "qemu-note-disk")
+    ))]
+    note_disk::names_probe();
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        any(feature = "qemu-note-disk", feature = "qemu-note-names")
+    )))]
     stack::enter(memory_summary, *boot)
 }
 

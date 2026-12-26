@@ -39,7 +39,7 @@ cleanup() {
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
     mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor"
-    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart; do
+    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign; do
       [[ -d "$TMP/$run" ]] || continue
       mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor/$run"
       find "$TMP/$run" -maxdepth 1 -type f \( -name '*.log' -o -name '*.png' -o -name '*.ppm' \) \
@@ -140,3 +140,100 @@ sha256sum -c "$TMP/revisions.sha"
 echo "Native note editor keyboard edit, save, reopen and fresh boot passed"
 echo "Native two-document selection and isolated persistence passed"
 echo "Native independent second revisions and read-only recovery passed"
+# The authoritative name probe uses the exact M3-Q disk, with no stale
+# firmware state, and can only write the separate fixed metadata pair.
+cp "$EFI" "$TMP/editor.efi"
+cargo build -p sorveth-boot --release --target x86_64-unknown-uefi --features qemu-note-names
+cp "$EFI" "$TMP/names.efi"
+EFI="$TMP/editor.efi"
+boot_names() {
+  local mode=$1 disk=$2 serial=$3 expected=$4
+  local dir="$TMP/$mode"
+  mkdir -p "$dir/esp/EFI/BOOT"
+  cp "$TMP/names.efi" "$dir/esp/EFI/BOOT/BOOTX64.EFI"
+  cp "$VARS" "$dir/vars.fd"
+  local result=0
+  timeout --signal=TERM --kill-after=5s 90s qemu-system-x86_64 \
+    -machine pc -nodefaults -m 512M -no-reboot -display none -vga std -net none \
+    -drive "if=pflash,format=raw,readonly=on,file=$CODE" \
+    -drive "if=pflash,format=raw,file=$dir/vars.fd" \
+    -drive "if=none,id=esp,format=raw,file=fat:rw:$dir/esp" \
+    -device ide-hd,bus=ide.0,unit=0,drive=esp,bootindex=1 \
+    -drive "if=none,id=notes,format=raw,file=$disk" \
+    -device "ide-hd,bus=ide.1,unit=0,drive=notes,serial=$serial" \
+    -device isa-debug-exit,iobase=0xf4,iosize=4 \
+    -serial "file:$dir/serial.log" -monitor none >"$dir/qemu.log" 2>&1 || result=$?
+  test "$result" = "$expected"
+  cmp "$TMP/names.efi" "$dir/esp/EFI/BOOT/BOOTX64.EFI"
+  sed -i 's/\r$//' "$dir/serial.log"
+}
+cp "$TMP/data.img" "$TMP/name-before.img"
+boot_names names-write "$TMP/data.img" SVNOTE-VM-DATA-ONLY 33
+grep -Fx 'SORVETH NAME DISK: legacy fallback names' "$TMP/names-write/serial.log"
+grep -Fx 'SORVETH NAME DISK: rename flushed and reread' "$TMP/names-write/serial.log"
+grep -Fx 'SORVETH NAME DISK: rebuilt labels preserve stable ids and exact revisions' "$TMP/names-write/serial.log"
+python3 - "$TMP/name-before.img" "$TMP/data.img" <<'PYVERIFY'
+import pathlib, struct, sys, zlib
+before, after = (pathlib.Path(p).read_bytes() for p in sys.argv[1:])
+assert len(before) == len(after) == 2 * 1024 * 1024
+assert not any(before[2048:])
+expected = bytearray(before)
+slot = bytearray(512)
+slot[:8] = b"SVNAM1\r\n"
+name = b"DATA NOTES"
+struct.pack_into("<HHI", slot, 8, 1, len(name), 1)
+slot[20:20+len(name)] = name
+struct.pack_into("<I", slot, 16, zlib.crc32(slot))
+expected[2048:2560] = slot
+assert after == expected
+print("Name-only update verified: exact metadata sector, both note pairs and untouched bytes")
+PYVERIFY
+sha256sum "$TMP/data.img" > "$TMP/named.sha"
+boot_names names-restart "$TMP/data.img" SVNOTE-VM-DATA-ONLY 33
+grep -Fx 'SORVETH NAME DISK: recovered authoritative name' "$TMP/names-restart/serial.log"
+grep -Fx 'SORVETH NAME DISK: rebuilt labels preserve stable ids and exact revisions' "$TMP/names-restart/serial.log"
+! grep -q 'rename flushed' "$TMP/names-restart/serial.log"
+sha256sum -c "$TMP/named.sha"
+boot named-restart "$TMP/data.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/named.sha"
+boot_names names-wrong "$TMP/data.img" SVNOTE-WRONG-DEVICE 35
+grep -Fx 'SORVETH NAME DISK: refused wrong device' "$TMP/names-wrong/serial.log"
+sha256sum -c "$TMP/named.sha"
+# A damaged name must not hide a body. On a disposable copy, damage
+# the First name's checksum; the UI must recover both note bodies.
+cp "$TMP/data.img" "$TMP/invalid-name.img"
+python3 - "$TMP/invalid-name.img" <<'PYINVALID'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+with p.open("r+b") as f:
+    f.seek(2048)
+    slot = bytearray(f.read(512))
+    # A damaged checksum remains incompatible with any authoritative name.
+    slot[20] ^= 1
+    f.seek(2048)
+    f.write(slot)
+PYINVALID
+sha256sum "$TMP/invalid-name.img" > "$TMP/invalid-name.sha"
+boot_names names-invalid "$TMP/invalid-name.img" SVNOTE-VM-DATA-ONLY 37
+grep -Fx 'SORVETH NAME DISK: rejected metadata or note state' "$TMP/names-invalid/serial.log"
+sha256sum -c "$TMP/invalid-name.sha"
+boot named-invalid "$TMP/invalid-name.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/invalid-name.sha"
+# Valid First name metadata in Second's pair is foreign, not Second's
+# name; do not overwrite it or let it rebind the selected identity.
+cp "$TMP/data.img" "$TMP/foreign-name.img"
+python3 - "$TMP/foreign-name.img" <<'PYFOREIGN'
+import pathlib, sys
+with pathlib.Path(sys.argv[1]).open("r+b") as f:
+    f.seek(2048)
+    slot = f.read(512)
+    f.seek(3072)
+    f.write(slot)
+PYFOREIGN
+sha256sum "$TMP/foreign-name.img" > "$TMP/foreign-name.sha"
+boot_names names-foreign "$TMP/foreign-name.img" SVNOTE-VM-DATA-ONLY 37
+grep -Fx 'SORVETH NAME DISK: rejected metadata or note state' "$TMP/names-foreign/serial.log"
+sha256sum -c "$TMP/foreign-name.sha"
+boot named-foreign "$TMP/foreign-name.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/foreign-name.sha"
+echo "Authoritative name metadata, legacy fallback and isolated readback passed"

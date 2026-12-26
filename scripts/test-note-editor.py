@@ -32,10 +32,10 @@ def check_text(path,expected):
                     for dx in range(2):
                         at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
                         assert int.from_bytes(data[at:at+3],"big")==color,(i,ch,row,col)
-def check_document(path,identity):
+def check_document(path,identity,label=None):
     w,h,data=space.read_ppm(path)
     x,y=w//4+34,h//8+24+36
-    for i,ch in enumerate("LOCAL NOTE "+str(identity)):
+    for i,ch in enumerate(label.ljust(18) if label is not None else "LOCAL NOTE "+str(identity)):
         for row,mask in enumerate(GLYPHS[ch]):
             for col in range(6):
                 color=0x49dfc2 if col<5 and mask & (1<<(4-col)) else 0x121e2f
@@ -75,11 +75,11 @@ def main(folder,mode):
                 cmd("human-monitor-command",{"command-line":f"sendkey {name} 100"})
                 if mark:wait(mark,offset)
                 time.sleep(.20)
-            def capture(name,text,status=None,identity=1):
+            def capture(name,text,status=None,identity=1,label=None):
                 path=folder/(name+".ppm")
                 cmd("screendump",{"filename":str(path)})
                 check_text(path,text)
-                check_document(path,identity)
+                check_document(path,identity,label)
                 if status is not None:check_status(path,status)
                 space.save_png(path,folder/(name+".png"))
             cmd("qmp_capabilities")
@@ -181,6 +181,25 @@ def main(folder,mode):
                 events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
                 assert [int(event,16) for event in events]==events_expected,events
                 assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*len(selections)
+                cmd("quit")
+                return
+            if mode in ("named-restart","named-invalid","named-foreign"):
+                close="SORVETH SPACE PROBE: studio resources"
+                first_label="DATA NOTES" if mode!="named-invalid" else "LOCAL NOTE 1"
+                for identity,keyname,body,label in [(1,"n","NOTE 27A",first_label),(2,"f5","NOTE 2D","LOCAL NOTE 2")]:
+                    key(keyname,"SORVETH NOTE EDITOR: recovered")
+                    capture(f"named-{identity}",body,identity=identity,label=label)
+                    key("esc",close)
+                markers=log.read_text(errors="replace")
+                assert re.findall(r"SORVETH NOTE EDITOR: selected (first|second)",markers)==["first","second"]
+                assert markers.count("SORVETH NOTE NAME: authoritative label")==int(mode!="named-invalid")
+                assert markers.count("SORVETH NOTE NAME: invalid metadata, fallback")==int(mode!="named-restart")
+                for intent,count in (("open",2),("save",0),("reload",0)):
+                    assert markers.count(f"SORVETH NOTE SERVICE: {intent} authorized")==count
+                assert markers.count("SORVETH NOTE CLIENT: draft loaded")==2
+                events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
+                assert [int(event,16) for event in events]==[1,2]*2
+                assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*2
                 cmd("quit")
                 return
             if mode=="wrong":
