@@ -83,6 +83,7 @@ fn storage_request_is_exact_and_carries_no_payload() {
 pub(crate) struct Document {
     id: DocumentId,
     label: sorveth_note::names::Label,
+    name_revision: Result<Option<sorveth_note::names::Revision>, sorveth_note::Error>,
     bytes: [u8; CAPACITY],
     len: usize,
     generation: u32,
@@ -105,6 +106,7 @@ impl Document {
         Ok(Self {
             id,
             label: sorveth_note::names::label(id, Ok(None)),
+            name_revision: Ok(None),
             bytes,
             len: text.len(),
             generation,
@@ -117,12 +119,23 @@ impl Document {
         self.id
     }
 
-    pub(crate) fn set_label(&mut self, label: sorveth_note::names::Label) -> Result<(), ()> {
-        if label.id != self.id {
+    pub(crate) fn set_name_revision(
+        &mut self,
+        id: DocumentId,
+        revision: Result<Option<sorveth_note::names::Revision>, sorveth_note::Error>,
+    ) -> Result<(), ()> {
+        if id != self.id {
             return Err(());
         }
-        self.label = label;
+        self.label = sorveth_note::names::label(id, revision);
+        self.name_revision = revision;
         Ok(())
+    }
+
+    pub(crate) fn name_revision(
+        &self,
+    ) -> Result<Option<sorveth_note::names::Revision>, sorveth_note::Error> {
+        self.name_revision
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -292,19 +305,21 @@ mod tests {
             name: custom,
         };
         assert!(doc
-            .set_label(names::label(second, Ok(Some(name_revision))))
+            .set_name_revision(second, Ok(Some(name_revision)))
             .is_err());
         assert_eq!(doc.label(), "LOCAL NOTE 1");
-        doc.set_label(names::label(first, Ok(Some(name_revision))))
+        doc.set_name_revision(first, Ok(Some(name_revision)))
             .unwrap();
         assert_eq!(doc.label(), "DATA NOTES");
+        assert_eq!(doc.name_revision(), Ok(Some(name_revision)));
         assert_eq!(doc.text(), revision.text);
         assert_eq!(doc.generation(), 2);
         assert!(doc.matches_revision(first, Some(revision)));
         assert!(!doc.dirty());
         let invalid = names::label(first, Err(sorveth_note::Error::Incompatible));
         assert_eq!(invalid.state, NameState::Invalid);
-        doc.set_label(invalid).unwrap();
+        doc.set_name_revision(first, Err(sorveth_note::Error::Incompatible))
+            .unwrap();
         assert_eq!(doc.label(), "LOCAL NOTE 1");
         assert_eq!(doc.text(), revision.text);
         assert!(!doc.dirty());

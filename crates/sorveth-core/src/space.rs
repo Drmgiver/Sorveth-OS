@@ -2,7 +2,7 @@
 //! of input and rendering; it is not a window-server or a user-space ABI.
 
 #[cfg(feature = "qemu-note-editor")]
-use sorveth_note::DocumentId;
+use sorveth_note::{names, DocumentId};
 
 const DESK: u32 = 0x101827;
 const RAIL: u32 = 0x1d2a3c;
@@ -28,6 +28,75 @@ enum Action {
     NoteSave,
     #[cfg(feature = "qemu-note-editor")]
     NoteReload,
+    #[cfg(feature = "qemu-note-editor")]
+    NoteRename,
+    #[cfg(feature = "qemu-note-editor")]
+    RenameConfirm,
+}
+
+// This capability has no app mailbox representation. Its fields are
+// private to the trusted Space UI; confirmation consumes the dialog.
+#[cfg(feature = "qemu-note-editor")]
+pub(crate) struct RenamePermit {
+    id: DocumentId,
+    baseline: Option<names::Revision>,
+    name: names::Name,
+}
+
+#[cfg(feature = "qemu-note-editor")]
+impl RenamePermit {
+    pub(crate) fn into_scope(self) -> (DocumentId, Option<names::Revision>, names::Name) {
+        (self.id, self.baseline, self.name)
+    }
+}
+
+#[cfg(feature = "qemu-note-editor")]
+struct RenameDialog {
+    id: DocumentId,
+    baseline: Option<names::Revision>,
+    bytes: [u8; names::MAX_NAME_BYTES],
+    len: usize,
+}
+
+#[cfg(feature = "qemu-note-editor")]
+impl RenameDialog {
+    fn start(doc: &crate::note_editor::Document) -> Option<Self> {
+        (doc.generation() != 0).then_some(())?;
+        Some(Self {
+            id: doc.id(),
+            baseline: doc.name_revision().ok()?,
+            bytes: [0; names::MAX_NAME_BYTES],
+            len: 0,
+        })
+    }
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).expect("validated input")
+    }
+
+    fn append(&mut self, ch: u8) {
+        if self.len < self.bytes.len()
+            && (ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b' ')
+        {
+            self.bytes[self.len] = ch;
+            self.len += 1;
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.len != 0 {
+            self.len -= 1;
+            self.bytes[self.len] = 0;
+        }
+    }
+
+    fn confirm(self) -> Option<RenamePermit> {
+        Some(RenamePermit {
+            id: self.id,
+            baseline: self.baseline,
+            name: names::Name::new(self.text())?,
+        })
+    }
 }
 
 trait Surface {
@@ -75,6 +144,8 @@ struct Scene {
     note: Option<crate::note_editor::Document>,
     #[cfg(feature = "qemu-note-editor")]
     note_status: &'static str,
+    #[cfg(feature = "qemu-note-editor")]
+    rename: Option<RenameDialog>,
 }
 
 impl Default for Scene {
@@ -92,6 +163,8 @@ impl Default for Scene {
             note: None,
             #[cfg(feature = "qemu-note-editor")]
             note_status: "",
+            #[cfg(feature = "qemu-note-editor")]
+            rename: None,
         }
     }
 }
@@ -159,7 +232,9 @@ impl Scene {
             | Action::NoteChar(_)
             | Action::NoteBackspace
             | Action::NoteSave
-            | Action::NoteReload => {}
+            | Action::NoteReload
+            | Action::NoteRename
+            | Action::RenameConfirm => {}
         }
     }
 
@@ -201,6 +276,12 @@ impl Scene {
         let x = (x as i32 + event.dx).clamp(0, w as i32 - 1) as u32;
         let y = (y as i32 + event.dy).clamp(0, h as i32 - 1) as u32;
         self.pointer = Some((x, y));
+        #[cfg(feature = "qemu-note-editor")]
+        if self.rename.is_some() {
+            self.pressed = event.left;
+            self.drag = None;
+            return;
+        }
         if event.left && !self.pressed {
             let focus = self.focus[self.active];
             for id in [focus, focus ^ 1] {
@@ -250,6 +331,7 @@ impl Scene {
         surface.text(16, height - 62, "F4 SWITCH SPACE", 1, TEXT);
         #[cfg(feature = "qemu-note-editor")]
         if self.note_focused() {
+            surface.text(16, height - 110, "F6 RENAME", 1, FOCUSED);
             surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
             surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
         } else {
@@ -312,6 +394,7 @@ impl Scene {
                     && self.note_status != "SAVE OR F3 DISCARD"
                     && self.note_status != "NOTE FULL"
                     && self.note_status != "EDIT REFUSED"
+                    && self.note_status != "RENAME REFUSED"
                 {
                     "UNSAVED"
                 } else {
@@ -326,6 +409,17 @@ impl Scene {
             } else {
                 surface.rect(x + 12, y + 48, width / 6, 3, FOCUSED);
             }
+        }
+        #[cfg(feature = "qemu-note-editor")]
+        if let Some(dialog) = &self.rename {
+            let x = width / 4 + 26;
+            let y = height / 4;
+            surface.rect(x, y, width / 2, 116, FOCUSED);
+            surface.rect(x + 2, y + 2, width / 2 - 4, 112, INK);
+            surface.text(x + 12, y + 12, "RENAME DOCUMENT", 2, FOCUSED);
+            surface.text(x + 12, y + 34, dialog.text(), 2, TEXT);
+            surface.text(x + 12, y + 62, "TYPE A NEW NAME", 1, TEXT);
+            surface.text(x + 12, y + 82, "ENTER CONFIRM  ESC CANCEL", 1, TEXT);
         }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
@@ -384,6 +478,8 @@ struct Keyboard {
     switch_held: bool,
     #[cfg(feature = "qemu-note-editor")]
     editing: bool,
+    #[cfg(feature = "qemu-note-editor")]
+    renaming: bool,
 }
 
 impl Keyboard {
@@ -432,11 +528,15 @@ impl Keyboard {
         }
         #[cfg(feature = "qemu-note-editor")]
         if self.editing {
+            if self.renaming && byte == if self.translated { 0x1c } else { 0x5a } {
+                return Some(Action::RenameConfirm);
+            }
             return match (self.translated, byte) {
                 (true, 0x0f) | (false, 0x0d) => Some(Action::FocusNext),
                 (true, 0x0e) | (false, 0x66) => Some(Action::NoteBackspace),
                 (true, 0x3c) | (false, 0x06) => Some(Action::NoteSave),
                 (true, 0x3d) | (false, 0x04) => Some(Action::NoteReload),
+                (true, 0x40) | (false, 0x0b) => Some(Action::NoteRename),
                 _ => crate::note_editor::character(self.translated, byte).map(Action::NoteChar),
             };
         }
@@ -592,14 +692,64 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
         #[cfg(feature = "qemu-note-editor")]
         {
             keyboard.editing = scene.note_focused();
+            keyboard.renaming = scene.rename.is_some();
         }
         if let Some(action) = keyboard.feed(byte) {
             #[cfg(feature = "qemu-note-editor")]
             {
                 use crate::note_editor::StorageIntent;
                 use crate::process_roots::{request_note_storage, NoteSession};
+                // While the trusted modal is open all other actions are
+                // swallowed; no key reaches the Notes client or switches focus.
+                if let Some(dialog) = scene.rename.as_mut() {
+                    match action {
+                        Action::NoteChar(ch) => dialog.append(ch),
+                        Action::NoteBackspace => dialog.backspace(),
+                        Action::CloseFocused => {
+                            scene.rename = None;
+                            crate::serial::write_line("SORVETH NOTE RENAME: cancelled");
+                        }
+                        Action::RenameConfirm => {
+                            let dialog = scene.rename.take().unwrap();
+                            match dialog.confirm().ok_or(()).and_then(|permit| {
+                                crate::note_disk::rename_document(
+                                    permit,
+                                    scene.note.as_mut().unwrap(),
+                                )
+                            }) {
+                                Ok(true) => {
+                                    scene.note_status = "NAME SAVED";
+                                    crate::serial::write_line(
+                                        "SORVETH NOTE RENAME: saved and verified",
+                                    );
+                                }
+                                Ok(false) => {
+                                    scene.note_status = "NAME UNCHANGED";
+                                    crate::serial::write_line("SORVETH NOTE RENAME: unchanged");
+                                }
+                                Err(()) => {
+                                    scene.note_status = "RENAME REFUSED";
+                                    crate::serial::write_line("SORVETH NOTE RENAME: refused");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    scene.draw(fb.width, fb.height, &mut surface);
+                    continue;
+                }
                 let mut handled = true;
                 match action {
+                    Action::NoteRename if scene.note_focused() => {
+                        scene.rename = RenameDialog::start(scene.note.as_ref().unwrap());
+                        scene.drag = None;
+                        if scene.rename.is_some() {
+                            crate::serial::write_line("SORVETH NOTE RENAME: dialog opened");
+                        } else {
+                            scene.note_status = "RENAME REFUSED";
+                            crate::serial::write_line("SORVETH NOTE RENAME: refused");
+                        }
+                    }
                     Action::OpenNote(document) if scene.active == 0 => {
                         if let Some(doc) = scene.note.as_ref() {
                             scene.focus[0] = 0;
@@ -1041,6 +1191,65 @@ mod tests {
         scene.close_focused();
         assert!(scene.note.is_none());
         assert_eq!(scene.focused(), Some(1));
+    }
+
+    #[cfg(feature = "qemu-note-editor")]
+    #[test]
+    fn trusted_rename_dialog_binds_exact_identity_and_baseline() {
+        use sorveth_note::{names::Name, Revision};
+        let mut doc =
+            crate::note_editor::Document::from_revision(DocumentId::Second, None).unwrap();
+        assert!(RenameDialog::start(&doc).is_none());
+        doc = crate::note_editor::Document::from_revision(
+            DocumentId::Second,
+            Some(Revision {
+                generation: 2,
+                text: "NOTE 2D",
+            }),
+        )
+        .unwrap();
+        let old = names::Revision {
+            generation: 7,
+            name: Name::new("OLD NAME").unwrap(),
+        };
+        doc.set_name_revision(DocumentId::Second, Ok(Some(old)))
+            .unwrap();
+        let mut dialog = RenameDialog::start(&doc).unwrap();
+        dialog.append(b' ');
+        assert!(dialog.confirm().is_none());
+        let mut dialog = RenameDialog::start(&doc).unwrap();
+        for ch in b"NEW NAMX" {
+            dialog.append(*ch);
+        }
+        dialog.backspace();
+        dialog.append(b'/');
+        dialog.append(b'E');
+        assert_eq!(
+            dialog.confirm().unwrap().into_scope(),
+            (
+                DocumentId::Second,
+                Some(old),
+                Name::new("NEW NAME").unwrap()
+            )
+        );
+        assert_eq!(doc.text(), "NOTE 2D");
+        assert_eq!(doc.generation(), 2);
+        assert!(!doc.dirty());
+        assert_eq!(doc.label(), "OLD NAME");
+        doc.set_name_revision(DocumentId::Second, Err(sorveth_note::Error::Incompatible))
+            .unwrap();
+        assert!(RenameDialog::start(&doc).is_none());
+        let mut keyboard = Keyboard {
+            translated: true,
+            editing: true,
+            ..Keyboard::default()
+        };
+        assert_eq!(keyboard.feed(0x40), Some(Action::NoteRename));
+        assert_eq!(keyboard.feed(0xc0), None);
+        assert_eq!(keyboard.feed(0x1c), None);
+        keyboard.renaming = true;
+        assert_eq!(keyboard.feed(0x1c), Some(Action::RenameConfirm));
+        assert_eq!(keyboard.feed(0x9c), None);
     }
 
     #[test]

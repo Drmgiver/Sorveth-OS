@@ -186,7 +186,7 @@ impl Disk {
         ])
     }
 
-    #[cfg(feature = "qemu-note-names")]
+    #[cfg(any(feature = "qemu-note-names", feature = "qemu-note-editor"))]
     unsafe fn write_name(
         &self,
         document: DocumentId,
@@ -443,8 +443,49 @@ pub(crate) fn open_document(
         names::NameState::Legacy => {}
     }
     let mut doc = crate::note_editor::Document::from_revision(document, revision)?;
-    doc.set_label(label)?;
+    doc.set_name_revision(document, name_result)?;
     Ok(doc)
+}
+
+/// Trusted desktop-only rename. The consumed permit carries the exact
+/// document and name revision displayed when the user opened the dialog.
+#[cfg(feature = "qemu-note-editor")]
+pub(crate) fn rename_document(
+    permit: crate::space::RenamePermit,
+    doc: &mut crate::note_editor::Document,
+) -> Result<bool, ()> {
+    use sorveth_note::names;
+    let (id, baseline, name) = permit.into_scope();
+    if doc.id() != id || doc.generation() == 0 || doc.name_revision() != Ok(baseline) {
+        return Err(());
+    }
+    let disk = unsafe { Disk::bind() }.map_err(|_| ())?;
+    let body = unsafe { disk.read_pair(id) }.map_err(|_| ())?;
+    let body_revision = sorveth_note::open_document(id, &body).map_err(|_| ())?;
+    if !doc.matches_revision(id, body_revision) {
+        return Err(());
+    }
+    let slots = unsafe { disk.read_names(id) }.map_err(|_| ())?;
+    if names::open(id, &slots).map_err(|_| ())? != baseline {
+        return Err(());
+    }
+    let Some(plan) = names::plan_save(id, &slots, name).map_err(|_| ())? else {
+        return Ok(false);
+    };
+    let generation = baseline
+        .map_or(0, |r| r.generation)
+        .checked_add(1)
+        .ok_or(())?;
+    unsafe { disk.write_name(id, &plan) }.map_err(|_| ())?;
+    let reread = unsafe { disk.read_names(id) }.map_err(|_| ())?;
+    let expected = Some(names::Revision { generation, name });
+    if names::open(id, &reread) != Ok(expected)
+        || unsafe { disk.read_pair(id) }.map_err(|_| ())? != body
+    {
+        return Err(());
+    }
+    doc.set_name_revision(id, Ok(expected))?;
+    Ok(true)
 }
 
 /// Serialize the single editor's save on the guarded disk. Refuse an

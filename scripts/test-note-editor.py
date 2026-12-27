@@ -12,6 +12,7 @@ spec=importlib.util.spec_from_file_location("space_test",Path(__file__).with_nam
 space=importlib.util.module_from_spec(spec);spec.loader.exec_module(space)
 EXPECTED="NOTE 27"
 GLYPHS={
+    "I":[31,4,4,4,4,4,31],"R":[30,17,17,30,20,18,17],"M":[17,27,21,21,17,17,17],
     "L":[16,16,16,16,16,16,31],"1":[4,12,4,4,4,4,14],
     "N":[17,25,21,19,17,17,17],"O":[14,17,17,17,17,17,14],
     "T":[31,4,4,4,4,4,4],"E":[31,16,16,30,16,16,31],
@@ -53,6 +54,19 @@ def check_status(path,expected):
                 color=0x49dfc2 if col<5 and mask & (1<<(4-col)) else 0x121e2f
                 at=((y+row)*w+x+i*6+col)*3
                 assert int.from_bytes(data[at:at+3],"big")==color,(i,ch,row,col)
+def check_rename_dialog(path,expected):
+    w,h,data=space.read_ppm(path)
+    for text,x,y,fg in [("RENAME DOCUMENT",w//4+38,h//4+12,0x49dfc2),
+                         (expected.ljust(18),w//4+38,h//4+34,0xeaf3fc)]:
+        for i,ch in enumerate(text):
+            for row,mask in enumerate(GLYPHS[ch]):
+                for col in range(6):
+                    color=fg if col<5 and mask & (1<<(4-col)) else 0x121e2f
+                    for dy in range(2):
+                        for dx in range(2):
+                            at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
+                            assert int.from_bytes(data[at:at+3],"big")==color,(text,i,ch,row,col)
+
 def main(folder,mode):
     log=folder/"serial.log";sock=folder/"qmp.sock"
     space.until(sock.exists)
@@ -181,6 +195,83 @@ def main(folder,mode):
                 events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
                 assert [int(event,16) for event in events]==events_expected,events
                 assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*len(selections)
+                cmd("quit")
+                return
+            if mode in ("rename-first","rename-second","rename-restart","rename-invalid","rename-foreign"):
+                close="SORVETH SPACE PROBE: studio resources"
+                edit="SORVETH NOTE CLIENT: linked edit accepted"
+                opened="SORVETH NOTE RENAME: dialog opened"
+                saved="SORVETH NOTE RENAME: saved and verified"
+                labels={1:"ACTIVE NOTES",2:"LOCAL DATA"}
+                bodies={1:"NOTE 27A",2:"NOTE 2D"}
+                prior={1:"DATA NOTES",2:"LOCAL NOTE 2"}
+                def type_name(text):
+                    for ch in text:key("spc" if ch==" " else ch.lower())
+                def open_note(identity):
+                    key("n" if identity==1 else "f5","SORVETH NOTE EDITOR: recovered")
+                def modal_capture(name,text):
+                    path=folder/(name+".ppm")
+                    cmd("screendump",{"filename":str(path)})
+                    check_rename_dialog(path,text)
+                    space.save_png(path,folder/(name+".png"))
+                if mode=="rename-restart":
+                    for identity in (1,2):
+                        open_note(identity)
+                        capture(f"renamed-{identity}",bodies[identity],identity=identity,label=labels[identity])
+                        key("esc",close)
+                    expected_events=[1,2]*2
+                    opens=2
+                    writes=0
+                elif mode in ("rename-invalid","rename-foreign"):
+                    identity=1 if mode=="rename-invalid" else 2
+                    open_note(identity)
+                    label="LOCAL NOTE "+str(identity)
+                    key("f6","SORVETH NOTE RENAME: refused")
+                    capture("invalid-refused",bodies[identity],identity=identity,label=label)
+                    key("esc",close)
+                    opens=1; writes=0; expected_events=[1,2]
+                else:
+                    identity=1 if mode=="rename-first" else 2
+                    open_note(identity)
+                    capture("before-rename",bodies[identity],identity=identity,label=prior[identity])
+                    # Keep an unsaved body while renaming. Modal typing and
+                    # unrelated shortcuts must never change body/focus or save.
+                    key("x",edit)
+                    key("f6",opened)
+                    type_name("CANCEL")
+                    modal_capture("cancel-dialog","CANCEL")
+                    key("f2"); key("f4"); key("f5"); key("tab")
+                    key("esc","SORVETH NOTE RENAME: cancelled")
+                    capture("after-cancel",bodies[identity]+"X","UNSAVED",identity,prior[identity])
+                    key("f6",opened)
+                    key("ret","SORVETH NOTE RENAME: refused")
+                    capture("empty-name-refused",bodies[identity]+"X",identity=identity,label=prior[identity])
+                    key("f6",opened)
+                    type_name(labels[identity]+"X"); key("backspace")
+                    modal_capture("confirm-dialog",labels[identity])
+                    key("ret",saved)
+                    capture("after-rename",bodies[identity]+"X","UNSAVED",identity,labels[identity])
+                    key("f6",opened); type_name(labels[identity])
+                    key("ret","SORVETH NOTE RENAME: unchanged")
+                    key("backspace",edit)
+                    capture("restored-body",bodies[identity],"NO CHANGES",identity,labels[identity])
+                    key("esc",close)
+                    open_note(identity)
+                    capture("reopened-name",bodies[identity],identity=identity,label=labels[identity])
+                    key("esc",close)
+                    opens=2; writes=1; expected_events=[1,2,3,4,1,2]
+                markers=log.read_text(errors="replace")
+                assert markers.count(saved)==writes
+                assert markers.count("SORVETH NOTE SERVICE: open authorized")==opens
+                assert markers.count("SORVETH NOTE SERVICE: save authorized")==0
+                assert markers.count("SORVETH NOTE SERVICE: reload authorized")==0
+                assert markers.count("SORVETH NOTE CLIENT: draft loaded")==opens
+                assert markers.count(edit)==2*writes
+                assert markers.count("SORVETH NOTE RENAME: cancelled")==writes
+                assert markers.count("SORVETH NOTE RENAME: unchanged")==writes
+                events=re.findall(r"SORVETH NOTE SESSION: event (?:0x)?([0-9a-fA-F]+)",markers)
+                assert [int(event,16) for event in events]==expected_events,events
+                assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*opens
                 cmd("quit")
                 return
             if mode in ("named-restart","named-invalid","named-foreign"):

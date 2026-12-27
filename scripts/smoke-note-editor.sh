@@ -39,7 +39,7 @@ cleanup() {
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
     mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor"
-    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign; do
+    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign rename-first rename-second rename-restart rename-invalid rename-foreign; do
       [[ -d "$TMP/$run" ]] || continue
       mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor/$run"
       find "$TMP/$run" -maxdepth 1 -type f \( -name '*.log' -o -name '*.png' -o -name '*.ppm' \) \
@@ -237,3 +237,21 @@ sha256sum -c "$TMP/foreign-name.sha"
 boot named-foreign "$TMP/foreign-name.img" SVNOTE-VM-DATA-ONLY
 sha256sum -c "$TMP/foreign-name.sha"
 echo "Authoritative name metadata, legacy fallback and isolated readback passed"
+
+# Native trusted rename (separate from the privileged format probe).
+# The old named disk is kept intact for existing regression controls.
+cp "$TMP/data.img" "$TMP/rename-native.img"
+cp "$TMP/rename-native.img" "$TMP/rename-first-before.img"
+boot rename-first "$TMP/rename-native.img" SVNOTE-VM-DATA-ONLY
+python3 scripts/check-note-name.py first "$TMP/rename-first-before.img" "$TMP/rename-native.img"
+cp "$TMP/rename-native.img" "$TMP/rename-second-before.img"
+boot rename-second "$TMP/rename-native.img" SVNOTE-VM-DATA-ONLY
+python3 scripts/check-note-name.py second "$TMP/rename-second-before.img" "$TMP/rename-native.img"
+sha256sum "$TMP/rename-native.img" > "$TMP/rename-native.sha"
+boot rename-restart "$TMP/rename-native.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/rename-native.sha"
+boot rename-invalid "$TMP/invalid-name.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/invalid-name.sha"
+boot rename-foreign "$TMP/foreign-name.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/foreign-name.sha"
+echo "Trusted native rename, dismissal, identity and read-only recovery passed"
