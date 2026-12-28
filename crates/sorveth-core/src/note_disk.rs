@@ -56,22 +56,57 @@ unsafe fn delay() {
     }
 }
 
-unsafe fn wait(data: bool) -> Result<(), Failure> {
+// Keep the existing bounded poll and readiness rules. Report the exact
+// operation and last observed status on failure, without another port read
+// (the command may have transitioned since the last poll).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Poll {
+    Pending,
+    Ready,
+    DeviceError,
+}
+
+fn poll_status(status: u8, data: bool) -> Poll {
+    if status == 0xff || status == 0 {
+        Poll::DeviceError
+    } else if status & BUSY != 0 {
+        Poll::Pending
+    } else if status & ERROR != 0 {
+        Poll::DeviceError
+    } else if (status & DRQ != 0) == data {
+        Poll::Ready
+    } else {
+        Poll::Pending
+    }
+}
+
+fn report_wait_failure(stage: &str, status: u8, data: bool, timeout: bool) {
+    crate::serial::write("SORVETH NOTE ATA: ");
+    crate::serial::write(stage);
+    crate::serial::write(if timeout { " timeout" } else { " device error" });
+    crate::serial::write(if data {
+        " expected DRQ status="
+    } else {
+        " expected idle status="
+    });
+    crate::serial::write_hex_u64(u64::from(status));
+    crate::serial::write_line("");
+}
+
+unsafe fn wait(stage: &str, data: bool) -> Result<(), Failure> {
+    let mut status = 0;
     for _ in 0..1_000_000 {
-        let s = in8(ALT);
-        if s == 0xff || s == 0 {
-            return Err(Failure::Device);
-        }
-        if s & BUSY == 0 {
-            if s & ERROR != 0 {
+        status = in8(ALT);
+        match poll_status(status, data) {
+            Poll::DeviceError => {
+                report_wait_failure(stage, status, data, false);
                 return Err(Failure::Device);
             }
-            if (s & DRQ != 0) == data {
-                return Ok(());
-            }
+            Poll::Ready => return Ok(()),
+            Poll::Pending => core::hint::spin_loop(),
         }
-        core::hint::spin_loop();
     }
+    report_wait_failure(stage, status, data, true);
     Err(Failure::Timeout)
 }
 
@@ -118,19 +153,19 @@ impl Disk {
         out8(ALT, 2); // nIEN: polled secondary channel
         out8(BASE + 6, 0xa0); // secondary master ONLY
         delay();
-        wait(false)?;
+        wait("identify selected", false)?;
         for reg in 2..=5 {
             out8(BASE + reg, 0);
         }
         out8(BASE + 7, 0xec); // IDENTIFY DEVICE
         delay();
-        wait(true)?;
+        wait("identify data", true)?;
         let mut words = [0u16; 256];
         for word in &mut words {
             *word = in16(BASE);
         }
         delay();
-        wait(false)?;
+        wait("identify completion", false)?;
         if !identify_ok(&words) {
             return Err(Failure::WrongDevice);
         }
@@ -139,10 +174,10 @@ impl Disk {
 
     unsafe fn select(&self, sector: FixtureSector) -> Result<(), Failure> {
         let slot = sector.index().ok_or(Failure::Unsupported)?;
-        wait(false)?;
+        wait("sector preselect", false)?;
         out8(BASE + 6, 0xe0);
         delay();
-        wait(false)?;
+        wait("sector selected", false)?;
         out8(BASE + 2, 1);
         out8(BASE + 3, slot as u8);
         out8(BASE + 4, 0);
@@ -154,13 +189,13 @@ impl Disk {
         self.select(slot)?;
         out8(BASE + 7, 0x20);
         delay();
-        wait(true)?;
+        wait("read data", true)?;
         let mut bytes = [0; SLOT_SIZE];
         for chunk in bytes.chunks_exact_mut(2) {
             chunk.copy_from_slice(&in16(BASE).to_le_bytes());
         }
         delay();
-        wait(false)?;
+        wait("read completion", false)?;
         Ok(bytes)
     }
 
@@ -199,15 +234,15 @@ impl Disk {
         self.select(sector)?;
         out8(BASE + 7, 0x30);
         delay();
-        wait(true)?;
+        wait("write data", true)?;
         for chunk in bytes.chunks_exact(2) {
             out16(BASE, u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         delay();
-        wait(false)?;
+        wait("write completion", false)?;
         out8(BASE + 7, 0xe7); // flush before any success marker
         delay();
-        wait(false)?;
+        wait("flush completion", false)?;
         if &self.read(sector)? != bytes {
             return Err(Failure::Record);
         }
@@ -524,6 +559,24 @@ pub(crate) fn save_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_classification_preserves_all_existing_status_rules() {
+        for status in 0u8..=u8::MAX {
+            for data in [false, true] {
+                let expected = if status == 0 || status == 0xff {
+                    Poll::DeviceError
+                } else if status & BUSY == 0 && status & ERROR != 0 {
+                    Poll::DeviceError
+                } else if status & BUSY == 0 && (status & DRQ != 0) == data {
+                    Poll::Ready
+                } else {
+                    Poll::Pending
+                };
+                assert_eq!(poll_status(status, data), expected);
+            }
+        }
+    }
 
     #[test]
     fn only_the_fixture_identity_and_geometry_are_accepted() {

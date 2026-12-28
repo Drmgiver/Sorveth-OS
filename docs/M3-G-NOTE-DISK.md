@@ -30,3 +30,15 @@ https://github.com/qemu/qemu/blob/master/hw/ide/piix.c .
 M3-O extends this probe to a second isolated two-slot pair; the original
 pair's format and sector assignments remain unchanged. See
 [M3-O: bounded document pairs](M3-O-NOTE-PAIRS.md) for the extended fixture.
+
+## ATA wait failures
+
+Every guarded ATA wait identifies the operation (identify, sector
+selection, read, write or flush), whether it expected DRQ or idle,
+and the last sampled alternate-status byte in a serial failure line.
+The previous probe success/failure markers and the finite polling bound
+are unchanged. The failure log does not read another status register or
+retry a possibly completed write. These details distinguish where a
+transient fixture failure occurred; they are not additional successful
+storage evidence. A host test exhaustively compares all 256 status bytes
+for both expected phases with the existing readiness/error predicate.
