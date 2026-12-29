@@ -32,6 +32,10 @@ enum Action {
     NoteRename,
     #[cfg(feature = "qemu-note-editor")]
     RenameConfirm,
+    #[cfg(feature = "qemu-note-editor")]
+    BrowseNotes,
+    #[cfg(feature = "qemu-note-editor")]
+    BrowseFirst,
 }
 
 // This capability has no app mailbox representation. Its fields are
@@ -99,6 +103,34 @@ impl RenameDialog {
     }
 }
 
+// A separate, read-only desktop capability. No client app can mint it;
+// selected entries still use the usual document-scoped Open permit.
+#[cfg(feature = "qemu-note-editor")]
+pub(crate) struct BrowsePermit(());
+
+#[cfg(feature = "qemu-note-editor")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowseEntry {
+    Saved(names::Label),
+    Empty,
+    Refused,
+}
+
+#[cfg(feature = "qemu-note-editor")]
+struct NoteBrowser {
+    entries: [BrowseEntry; 2],
+}
+
+#[cfg(feature = "qemu-note-editor")]
+impl NoteBrowser {
+    fn select(&self, row: usize) -> Option<DocumentId> {
+        match self.entries.get(row)? {
+            BrowseEntry::Saved(label) => Some(label.id),
+            _ => None,
+        }
+    }
+}
+
 trait Surface {
     fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32);
     fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, color: u32);
@@ -146,6 +178,8 @@ struct Scene {
     note_status: &'static str,
     #[cfg(feature = "qemu-note-editor")]
     rename: Option<RenameDialog>,
+    #[cfg(feature = "qemu-note-editor")]
+    browser: Option<NoteBrowser>,
 }
 
 impl Default for Scene {
@@ -165,6 +199,8 @@ impl Default for Scene {
             note_status: "",
             #[cfg(feature = "qemu-note-editor")]
             rename: None,
+            #[cfg(feature = "qemu-note-editor")]
+            browser: None,
         }
     }
 }
@@ -234,7 +270,9 @@ impl Scene {
             | Action::NoteSave
             | Action::NoteReload
             | Action::NoteRename
-            | Action::RenameConfirm => {}
+            | Action::RenameConfirm
+            | Action::BrowseNotes
+            | Action::BrowseFirst => {}
         }
     }
 
@@ -277,7 +315,7 @@ impl Scene {
         let y = (y as i32 + event.dy).clamp(0, h as i32 - 1) as u32;
         self.pointer = Some((x, y));
         #[cfg(feature = "qemu-note-editor")]
-        if self.rename.is_some() {
+        if self.rename.is_some() || self.browser.is_some() {
             self.pressed = event.left;
             self.drag = None;
             return;
@@ -329,6 +367,10 @@ impl Scene {
         }
         surface.text(16, height - 78, "TAB FOCUS", 1, TEXT);
         surface.text(16, height - 62, "F4 SWITCH SPACE", 1, TEXT);
+        #[cfg(feature = "qemu-note-editor")]
+        if self.active == 0 {
+            surface.text(16, height - 142, "F7 SAVED NOTES", 1, FOCUSED);
+        }
         #[cfg(feature = "qemu-note-editor")]
         if self.note_focused() {
             surface.text(16, height - 110, "F6 RENAME", 1, FOCUSED);
@@ -421,6 +463,39 @@ impl Scene {
             surface.text(x + 12, y + 62, "TYPE A NEW NAME", 1, TEXT);
             surface.text(x + 12, y + 82, "ENTER CONFIRM  ESC CANCEL", 1, TEXT);
         }
+        #[cfg(feature = "qemu-note-editor")]
+        if let Some(browser) = &self.browser {
+            let x = width / 4 + 26;
+            let y = height / 4;
+            surface.rect(x, y, width / 2, 142, FOCUSED);
+            surface.rect(x + 2, y + 2, width / 2 - 4, 138, INK);
+            surface.text(x + 12, y + 12, "SAVED NOTES", 2, FOCUSED);
+            for (row, entry) in browser.entries.iter().enumerate() {
+                let top = y + 35 + row as u32 * 41;
+                let (label, state) = match entry {
+                    BrowseEntry::Saved(label) => (
+                        label.name.as_str(),
+                        match label.state {
+                            names::NameState::Named => "SAVED",
+                            names::NameState::Legacy => "LEGACY NAME",
+                            names::NameState::Invalid => "NAME INVALID",
+                        },
+                    ),
+                    BrowseEntry::Empty => ("EMPTY SLOT", "NOT SAVED"),
+                    BrowseEntry::Refused => ("UNAVAILABLE", "STORAGE REFUSED"),
+                };
+                surface.text(x + 12, top, label, 2, TEXT);
+                surface.text(
+                    x + 12,
+                    top + 17,
+                    if row == 0 { "F1 FIRST" } else { "F5 SECOND" },
+                    1,
+                    FOCUSED,
+                );
+                surface.text(x + 92, top + 17, state, 1, TEXT);
+            }
+            surface.text(x + 12, y + 122, "ESC CANCEL", 1, TEXT);
+        }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
             surface.rect(x, y, 9, 3, TEXT);
@@ -480,6 +555,8 @@ struct Keyboard {
     editing: bool,
     #[cfg(feature = "qemu-note-editor")]
     renaming: bool,
+    #[cfg(feature = "qemu-note-editor")]
+    browsing: bool,
 }
 
 impl Keyboard {
@@ -521,6 +598,14 @@ impl Keyboard {
         if byte == close_scan {
             return (!core::mem::replace(&mut self.close_held, true))
                 .then_some(Action::CloseFocused);
+        }
+        #[cfg(feature = "qemu-note-editor")]
+        if byte == if self.translated { 0x41 } else { 0x83 } {
+            return Some(Action::BrowseNotes);
+        }
+        #[cfg(feature = "qemu-note-editor")]
+        if self.browsing && byte == if self.translated { 0x3b } else { 0x05 } {
+            return Some(Action::BrowseFirst);
         }
         #[cfg(feature = "qemu-note-editor")]
         if byte == if self.translated { 0x3f } else { 0x03 } {
@@ -693,6 +778,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
         {
             keyboard.editing = scene.note_focused();
             keyboard.renaming = scene.rename.is_some();
+            keyboard.browsing = scene.browser.is_some();
         }
         if let Some(action) = keyboard.feed(byte) {
             #[cfg(feature = "qemu-note-editor")]
@@ -738,8 +824,40 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                     scene.draw(fb.width, fb.height, &mut surface);
                     continue;
                 }
+                // The browser is modal: all unrelated input is swallowed.
+                // Opening follows the existing per-document session path.
+                let action = if let Some(browser) = &scene.browser {
+                    let row = match action {
+                        Action::BrowseFirst => Some(0),
+                        Action::OpenNote(DocumentId::Second) => Some(1),
+                        Action::CloseFocused => {
+                            scene.browser = None;
+                            crate::serial::write_line("SORVETH NOTE BROWSER: cancelled");
+                            scene.draw(fb.width, fb.height, &mut surface);
+                            continue;
+                        }
+                        _ => None,
+                    };
+                    let Some(row) = row else { continue };
+                    let Some(id) = browser.select(row) else {
+                        crate::serial::write_line("SORVETH NOTE BROWSER: selection refused");
+                        continue;
+                    };
+                    scene.browser = None;
+                    crate::serial::write_line("SORVETH NOTE BROWSER: identity selected");
+                    Action::OpenNote(id)
+                } else {
+                    action
+                };
                 let mut handled = true;
                 match action {
+                    Action::BrowseNotes if scene.active == 0 => {
+                        let entries = crate::note_disk::browse_documents(BrowsePermit(()));
+                        scene.browser = Some(NoteBrowser { entries });
+                        scene.drag = None;
+                        crate::serial::write_line("SORVETH NOTE BROWSER: opened");
+                    }
+                    Action::BrowseNotes | Action::BrowseFirst => {}
                     Action::NoteRename if scene.note_focused() => {
                         scene.rename = RenameDialog::start(scene.note.as_ref().unwrap());
                         scene.drag = None;
@@ -1250,6 +1368,63 @@ mod tests {
         keyboard.renaming = true;
         assert_eq!(keyboard.feed(0x1c), Some(Action::RenameConfirm));
         assert_eq!(keyboard.feed(0x9c), None);
+    }
+
+    #[cfg(feature = "qemu-note-editor")]
+    #[test]
+    fn note_browser_uses_identity_not_name_and_refuses_unsaved_rows() {
+        let shared = names::Name::new("SAME NAME").unwrap();
+        let label = |id| {
+            BrowseEntry::Saved(names::Label {
+                id,
+                name: shared,
+                state: names::NameState::Named,
+            })
+        };
+        let browser = NoteBrowser {
+            entries: [label(DocumentId::First), label(DocumentId::Second)],
+        };
+        assert_eq!(browser.select(0), Some(DocumentId::First));
+        assert_eq!(browser.select(1), Some(DocumentId::Second));
+        assert_eq!(browser.select(2), None);
+        let blocked = NoteBrowser {
+            entries: [BrowseEntry::Empty, BrowseEntry::Refused],
+        };
+        assert_eq!(blocked.select(0), None);
+        assert_eq!(blocked.select(1), None);
+        let mut scene = Scene::default();
+        scene.browser = Some(browser);
+        scene.pointer_event(
+            PointerEvent {
+                dx: 250,
+                dy: 110,
+                left: true,
+            },
+            800,
+            600,
+        );
+        assert_eq!(scene.focused(), Some(0));
+        assert!(scene.drag.is_none());
+        for (translated, f7, f1, f5) in [(true, 0x41, 0x3b, 0x3f), (false, 0x83, 0x05, 0x03)] {
+            let mut keyboard = Keyboard {
+                translated,
+                ..Keyboard::default()
+            };
+            assert_eq!(keyboard.feed(f7), Some(Action::BrowseNotes));
+            assert_eq!(keyboard.feed(f1), None);
+            keyboard.browsing = true;
+            assert_eq!(keyboard.feed(f1), Some(Action::BrowseFirst));
+            assert_eq!(
+                keyboard.feed(f5),
+                Some(Action::OpenNote(DocumentId::Second))
+            );
+            if !translated {
+                assert_eq!(keyboard.feed(0xf0), None);
+                assert_eq!(keyboard.feed(f7), None);
+            } else {
+                assert_eq!(keyboard.feed(f7 | 0x80), None);
+            }
+        }
     }
 
     #[test]

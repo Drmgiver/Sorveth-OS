@@ -39,7 +39,7 @@ cleanup() {
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
     mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor"
-    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign rename-first rename-second rename-restart rename-invalid rename-foreign; do
+    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign rename-first rename-second rename-restart rename-invalid rename-foreign browse-saved browse-invalid browse-foreign browse-empty browse-wrong; do
       [[ -d "$TMP/$run" ]] || continue
       mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor/$run"
       find "$TMP/$run" -maxdepth 1 -type f \( -name '*.log' -o -name '*.png' -o -name '*.ppm' \) \
@@ -255,3 +255,17 @@ sha256sum -c "$TMP/invalid-name.sha"
 boot rename-foreign "$TMP/foreign-name.img" SVNOTE-VM-DATA-ONLY
 sha256sum -c "$TMP/foreign-name.sha"
 echo "Trusted native rename, dismissal, identity and read-only recovery passed"
+
+
+# Read-only native selection by stable identity and committed labels.
+boot browse-saved "$TMP/rename-native.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/rename-native.sha"
+boot browse-invalid "$TMP/invalid-name.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/invalid-name.sha"
+boot browse-foreign "$TMP/foreign-name.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/foreign-name.sha"
+boot browse-empty "$TMP/blank.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/blank.sha"
+boot browse-wrong "$TMP/rename-native.img" SVNOTE-WRONG-DEVICE
+sha256sum -c "$TMP/rename-native.sha"
+echo "Native saved-note browser selection, fallback and read-only guards passed"

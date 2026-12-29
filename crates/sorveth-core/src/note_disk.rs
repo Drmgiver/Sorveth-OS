@@ -482,6 +482,36 @@ pub(crate) fn open_document(
     Ok(doc)
 }
 
+/// Read committed labels for the two fixed identities. The trusted desk
+/// capability cannot write or import a client-selected sector. A bad name
+/// retains the valid body's fallback identity; a bad body is never listed
+/// as a saved document. The returned snapshot conveys no storage authority.
+#[cfg(feature = "qemu-note-editor")]
+pub(crate) fn browse_documents(
+    _permit: crate::space::BrowsePermit,
+) -> [crate::space::BrowseEntry; 2] {
+    use crate::space::BrowseEntry;
+    use sorveth_note::names;
+    let Ok(disk) = (unsafe { Disk::bind() }) else {
+        return [BrowseEntry::Refused; 2];
+    };
+    [DocumentId::First, DocumentId::Second].map(|id| {
+        let body = unsafe { disk.read_pair(id) }
+            .map_err(|_| sorveth_note::Error::NoIntactCopy)
+            .and_then(|slots| sorveth_note::open_document(id, &slots).map(|r| r.is_some()));
+        match body {
+            Ok(false) => BrowseEntry::Empty,
+            Err(_) => BrowseEntry::Refused,
+            Ok(true) => {
+                let name = unsafe { disk.read_names(id) }
+                    .map_err(|_| sorveth_note::Error::NoIntactCopy)
+                    .and_then(|slots| names::open(id, &slots));
+                BrowseEntry::Saved(names::label(id, name))
+            }
+        }
+    })
+}
+
 /// Trusted desktop-only rename. The consumed permit carries the exact
 /// document and name revision displayed when the user opened the dialog.
 #[cfg(feature = "qemu-note-editor")]

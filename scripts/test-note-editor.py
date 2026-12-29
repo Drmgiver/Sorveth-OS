@@ -20,7 +20,7 @@ GLYPHS={
     "D":[30,17,17,17,17,17,30],"G":[14,17,16,23,17,17,15],
     "H":[17,17,17,31,17,17,17],"S":[15,16,16,14,1,1,30],
     "U":[17,17,17,17,17,17,14],"V":[17,17,17,17,17,10,4],
-    "X":[17,17,10,4,10,17,17]," ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],
+    "X":[17,17,10,4,10,17,17],"P":[30,17,17,30,16,16,16],"Y":[17,17,10,4,4,4,4],"B":[30,17,17,30,17,17,30],"F":[31,16,16,30,16,16,16],"3":[30,1,1,14,1,1,30]," ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],
 }
 def check_text(path,expected):
     w,h,data=space.read_ppm(path)
@@ -67,6 +67,25 @@ def check_rename_dialog(path,expected):
                             at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
                             assert int.from_bytes(data[at:at+3],"big")==color,(text,i,ch,row,col)
 
+def check_browser(path,labels,states):
+    w,h,data=space.read_ppm(path)
+    for row,label in enumerate(labels):
+        x,y=w//4+38,h//4+35+row*41
+        for i,ch in enumerate(label.ljust(18)):
+            for r,mask in enumerate(GLYPHS[ch]):
+                for col in range(6):
+                    color=0xeaf3fc if col<5 and mask & (1<<(4-col)) else 0x121e2f
+                    for dy in range(2):
+                        for dx in range(2):
+                            at=((y+r*2+dy)*w+x+i*12+col*2+dx)*3
+                            assert int.from_bytes(data[at:at+3],"big")==color,(row,i,ch,r,col)
+        for i,ch in enumerate(states[row]):
+            for r,mask in enumerate(GLYPHS[ch]):
+                for col in range(6):
+                    color=0xeaf3fc if col<5 and mask & (1<<(4-col)) else 0x121e2f
+                    at=((y+17+r)*w+x+80+i*6+col)*3
+                    assert int.from_bytes(data[at:at+3],"big")==color,(row,"state",i,ch,r,col)
+
 def main(folder,mode):
     log=folder/"serial.log";sock=folder/"qmp.sock"
     space.until(sock.exists)
@@ -98,6 +117,68 @@ def main(folder,mode):
                 space.save_png(path,folder/(name+".png"))
             cmd("qmp_capabilities")
             wait("SORVETH SPACE PROBE: ready")
+            if mode.startswith("browse-"):
+                opened="SORVETH NOTE BROWSER: opened"
+                refused="SORVETH NOTE BROWSER: selection refused"
+                cancel="SORVETH NOTE BROWSER: cancelled"
+                close="SORVETH SPACE PROBE: studio resources"
+                edit="SORVETH NOTE CLIENT: linked edit accepted"
+                def browser_capture(name,labels):
+                    path=folder/(name+".ppm")
+                    cmd("screendump",{"filename":str(path)})
+                    check_browser(path,labels,states)
+                    space.save_png(path,folder/(name+".png"))
+                labels={
+                    "browse-saved":("ACTIVE NOTES","LOCAL DATA"),
+                    "browse-invalid":("LOCAL NOTE 1","LOCAL NOTE 2"),
+                    "browse-foreign":("DATA NOTES","LOCAL NOTE 2"),
+                    "browse-empty":("EMPTY SLOT","EMPTY SLOT"),
+                    "browse-wrong":("UNAVAILABLE","UNAVAILABLE"),
+                }[mode]
+                states={
+                    "browse-saved":("SAVED","SAVED"),
+                    "browse-invalid":("NAME INVALID","LEGACY NAME"),
+                    "browse-foreign":("SAVED","NAME INVALID"),
+                    "browse-empty":("NOT SAVED","NOT SAVED"),
+                    "browse-wrong":("STORAGE REFUSED","STORAGE REFUSED"),
+                }[mode]
+                key("f7",opened)
+                browser_capture("listing",labels)
+                if mode in ("browse-empty","browse-wrong"):
+                    key("f1",refused); key("f5",refused)
+                    key("esc",cancel)
+                    opens=0
+                else:
+                    key("f5","SORVETH NOTE EDITOR: recovered")
+                    capture("second-selected","NOTE 2D",identity=2,label=labels[1])
+                    if mode=="browse-saved":
+                        # Browse while a dirty draft is open: the browser's
+                        # keys neither edit nor save it. Switching is refused.
+                        key("x",edit)
+                        key("f7",opened)
+                        browser_capture("dirty-listing",labels)
+                        key("f2");key("f4");key("n")
+                        key("esc",cancel)
+                        capture("draft-unchanged","NOTE 2DX","UNSAVED",2,labels[1])
+                        key("f7",opened)
+                        key("f1","SORVETH NOTE EDITOR: document switch refused")
+                        capture("dirty-switch-refused","NOTE 2DX","SAVE OR F3 DISCARD",2,labels[1])
+                        key("backspace",edit)
+                        capture("draft-restored","NOTE 2D","NO CHANGES",2,labels[1])
+                    key("esc",close)
+                    key("f7",opened)
+                    key("f1","SORVETH NOTE EDITOR: recovered")
+                    capture("first-selected","NOTE 27A",identity=1,label=labels[0])
+                    key("esc",close)
+                    opens=2
+                markers=log.read_text(errors="replace")
+                assert markers.count("SORVETH NOTE SERVICE: open authorized")==opens
+                assert markers.count("SORVETH NOTE SERVICE: save authorized")==0
+                assert markers.count("SORVETH NOTE SERVICE: reload authorized")==0
+                assert markers.count(edit)==2*int(mode=="browse-saved")
+                assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*opens
+                cmd("quit")
+                return
             if mode in ("multi","multi-restart"):
                 close="SORVETH SPACE PROBE: studio resources"
                 mark="SORVETH NOTE CLIENT: linked edit accepted"

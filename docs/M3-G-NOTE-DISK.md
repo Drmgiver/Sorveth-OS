@@ -42,3 +42,20 @@ retry a possibly completed write. These details distinguish where a
 transient fixture failure occurred; they are not additional successful
 storage evidence. A host test exhaustively compares all 256 status bytes
 for both expected phases with the existing readiness/error predicate.
+
+
+### M3-T: trusted saved-note browser
+
+In Studio, F7 opens a modal read-only listing of the two fixed document identities.
+F1 selects the first saved note and F5 the second; Escape closes the browser.
+Labels come from the committed name records only, with a distinguishable legacy
+or invalid-name fallback. Empty or unreadable bodies cannot be selected.
+The browser holds no app storage authority and makes no metadata writes.
+Selection reuses the existing document-scoped Open path, validates the body
+again and refuses a different document while an editor is open. A dirty draft
+is neither committed nor discarded by browsing or cancellation. Labels may
+repeat without changing identity; no arbitrary paths or enumeration of other
+devices are allowed. The fixture remains bounded to two identities, not a
+general filesystem. The new QEMU checks exercise actual F7 selection, both
+body labels, dirty-modal isolation, empty slots, damaged/foreign metadata and
+wrong-device refusal, with full-disk hashes before and after.
