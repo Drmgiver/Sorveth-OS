@@ -144,12 +144,50 @@ def main(folder,mode):
                 }[mode]
                 key("f7",opened)
                 browser_capture("listing",labels)
+                w,h,_=space.read_ppm(folder/"listing.ppm")
+                px,py=w//4,0
+                def pointer(events,mark):
+                    offset=len(log.read_text(errors="replace"))
+                    cmd("input-send-event",{"events":events})
+                    wait("SORVETH SPACE PROBE: pointer "+mark,offset)
+                def move_to(x,y):
+                    nonlocal px,py
+                    while (px,py)!=(x,y):
+                        dx=max(-80,min(80,x-px))
+                        dy=max(-80,min(80,y-py))
+                        pointer([{"type":"rel","data":{"axis":a,"value":v}}
+                                 for a,v in (("x",dx),("y",dy)) if v],"move")
+                        px+=dx;py+=dy
+                def left(down):
+                    pointer([{"type":"btn","data":{"button":"left","down":down}}],
+                            "press" if down else "release")
+                # Stay away from the independently sampled text pixels.
+                def row(row):
+                    move_to(w*3//4-20,h//4+(44,85,128)[row])
+                def click_row(index,mark):
+                    row(index)
+                    offset=len(log.read_text(errors="replace"))
+                    left(True);left(False)
+                    wait(mark,offset)
+                    time.sleep(.20)
                 if mode in ("browse-empty","browse-wrong"):
-                    key("f1",refused); key("f5",refused)
-                    key("esc",cancel)
+                    click_row(0,refused); key("f5",refused)
+                    if mode=="browse-wrong":
+                        key("esc",cancel)
+                    else:
+                        click_row(2,cancel)
                     opens=0
                 else:
-                    key("f5","SORVETH NOTE EDITOR: recovered")
+                    if mode=="browse-saved":
+                        # Pressing outside, crossing rows while held and
+                        # releasing cannot activate a different document.
+                        row(0);left(True);row(1);left(False)
+                        browser_capture("drag-cancelled",labels)
+                        move_to(w//4-20,h//4+85);left(True);row(1);left(False)
+                        browser_capture("outside-press-ignored",labels)
+                        click_row(1,"SORVETH NOTE EDITOR: recovered")
+                    else:
+                        key("f5","SORVETH NOTE EDITOR: recovered")
                     capture("second-selected","NOTE 2D",identity=2,label=labels[1])
                     if mode=="browse-saved":
                         # Browse while a dirty draft is open: the browser's
@@ -158,16 +196,19 @@ def main(folder,mode):
                         key("f7",opened)
                         browser_capture("dirty-listing",labels)
                         key("f2");key("f4");key("n")
-                        key("esc",cancel)
+                        click_row(2,cancel)
                         capture("draft-unchanged","NOTE 2DX","UNSAVED",2,labels[1])
                         key("f7",opened)
-                        key("f1","SORVETH NOTE EDITOR: document switch refused")
+                        click_row(0,"SORVETH NOTE EDITOR: document switch refused")
                         capture("dirty-switch-refused","NOTE 2DX","SAVE OR F3 DISCARD",2,labels[1])
                         key("backspace",edit)
                         capture("draft-restored","NOTE 2D","NO CHANGES",2,labels[1])
                     key("esc",close)
                     key("f7",opened)
-                    key("f1","SORVETH NOTE EDITOR: recovered")
+                    if mode=="browse-saved":
+                        click_row(0,"SORVETH NOTE EDITOR: recovered")
+                    else:
+                        key("f1","SORVETH NOTE EDITOR: recovered")
                     capture("first-selected","NOTE 27A",identity=1,label=labels[0])
                     key("esc",close)
                     opens=2

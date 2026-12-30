@@ -59,3 +59,16 @@ devices are allowed. The fixture remains bounded to two identities, not a
 general filesystem. The new QEMU checks exercise actual F7 selection, both
 body labels, dirty-modal isolation, empty slots, damaged/foreign metadata and
 wrong-device refusal, with full-disk hashes before and after.
+
+### M3-U: pointer input for saved-note browsing
+
+The trusted browser now supports clicking a saved row or its cancel footer,
+alongside the existing F1/F5/Escape controls. A click requires a matching
+press and release within one modal row. Dragging across rows cancels the
+gesture; a press outside the modal cannot activate a row on release.
+Pointer events remain isolated from underlying windows and produce the same
+trusted selection/cancellation actions as keyboard input. Unsaved, missing
+and refused entries do not grant document access, and the existing
+open-session and unsaved-draft guards still apply. The guest test uses
+real relative PS/2 pointer events and checks actual named note contents,
+cancelled drags, outside presses, refusal and unchanged whole-disk hashes.

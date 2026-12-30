@@ -119,10 +119,54 @@ pub(crate) enum BrowseEntry {
 #[cfg(feature = "qemu-note-editor")]
 struct NoteBrowser {
     entries: [BrowseEntry; 2],
+    pressed_row: Option<usize>,
 }
 
 #[cfg(feature = "qemu-note-editor")]
 impl NoteBrowser {
+    fn new(entries: [BrowseEntry; 2]) -> Self {
+        Self {
+            entries,
+            pressed_row: None,
+        }
+    }
+
+    // Match the drawn modal. Row two is the cancellation button.
+    fn hit(x: u32, y: u32, width: u32, height: u32) -> Option<usize> {
+        let left = width / 4 + 26;
+        let top = height / 4;
+        if !(left + 2..left + width / 2 - 2).contains(&x) {
+            return None;
+        }
+        match y.checked_sub(top)? {
+            32..=71 => Some(0),
+            73..=112 => Some(1),
+            119..=139 => Some(2),
+            _ => None,
+        }
+    }
+
+    // Activate only on a matched press/release, never a held button
+    // arriving from a different window or a drag across a row boundary.
+    fn pointer(&mut self, row: Option<usize>, pressed: bool, was_pressed: bool) -> Option<Action> {
+        if pressed && !was_pressed {
+            self.pressed_row = row;
+        } else if pressed && self.pressed_row != row {
+            self.pressed_row = None;
+        } else if !pressed {
+            let armed = self.pressed_row.take();
+            if was_pressed && armed == row {
+                return match armed {
+                    Some(0) => Some(Action::BrowseFirst),
+                    Some(1) => Some(Action::OpenNote(DocumentId::Second)),
+                    Some(2) => Some(Action::CloseFocused),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
     fn select(&self, row: usize) -> Option<DocumentId> {
         match self.entries.get(row)? {
             BrowseEntry::Saved(label) => Some(label.id),
@@ -309,16 +353,23 @@ impl Scene {
         ))
     }
 
-    fn pointer_event(&mut self, event: PointerEvent, w: u32, h: u32) {
+    fn pointer_event(&mut self, event: PointerEvent, w: u32, h: u32) -> Option<Action> {
         let (x, y) = self.pointer.unwrap_or((w / 4, 0));
         let x = (x as i32 + event.dx).clamp(0, w as i32 - 1) as u32;
         let y = (y as i32 + event.dy).clamp(0, h as i32 - 1) as u32;
         self.pointer = Some((x, y));
         #[cfg(feature = "qemu-note-editor")]
-        if self.rename.is_some() || self.browser.is_some() {
+        if let Some(browser) = self.browser.as_mut() {
+            let action = browser.pointer(NoteBrowser::hit(x, y, w, h), event.left, self.pressed);
             self.pressed = event.left;
             self.drag = None;
-            return;
+            return action;
+        }
+        #[cfg(feature = "qemu-note-editor")]
+        if self.rename.is_some() {
+            self.pressed = event.left;
+            self.drag = None;
+            return None;
         }
         if event.left && !self.pressed {
             let focus = self.focus[self.active];
@@ -345,6 +396,7 @@ impl Scene {
             self.drag = None;
         }
         self.pressed = event.left;
+        None
     }
 
     fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
@@ -493,8 +545,11 @@ impl Scene {
                     FOCUSED,
                 );
                 surface.text(x + 92, top + 17, state, 1, TEXT);
+                if matches!(entry, BrowseEntry::Saved(_)) {
+                    surface.text(x + 220, top + 17, "CLICK TO OPEN", 1, FOCUSED);
+                }
             }
-            surface.text(x + 12, y + 122, "ESC CANCEL", 1, TEXT);
+            surface.text(x + 12, y + 122, "ESC CANCEL OR CLICK HERE", 1, TEXT);
         }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
@@ -759,10 +814,10 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
             mouse.len = 0;
             continue;
         }
-        if status & 0x20 != 0 {
+        let action = if status & 0x20 != 0 {
             if let Some(event) = mouse.feed(byte) {
                 let was_pressed = scene.pressed;
-                scene.pointer_event(event, fb.width, fb.height);
+                let action = scene.pointer_event(event, fb.width, fb.height);
                 scene.draw(fb.width, fb.height, &mut surface);
                 crate::serial::write_line(if event.left && !was_pressed {
                     "SORVETH SPACE PROBE: pointer press"
@@ -771,16 +826,20 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                 } else {
                     "SORVETH SPACE PROBE: pointer move"
                 });
+                action
+            } else {
+                None
             }
-            continue;
-        }
-        #[cfg(feature = "qemu-note-editor")]
-        {
-            keyboard.editing = scene.note_focused();
-            keyboard.renaming = scene.rename.is_some();
-            keyboard.browsing = scene.browser.is_some();
-        }
-        if let Some(action) = keyboard.feed(byte) {
+        } else {
+            #[cfg(feature = "qemu-note-editor")]
+            {
+                keyboard.editing = scene.note_focused();
+                keyboard.renaming = scene.rename.is_some();
+                keyboard.browsing = scene.browser.is_some();
+            }
+            keyboard.feed(byte)
+        };
+        if let Some(action) = action {
             #[cfg(feature = "qemu-note-editor")]
             {
                 use crate::note_editor::StorageIntent;
@@ -853,7 +912,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                 match action {
                     Action::BrowseNotes if scene.active == 0 => {
                         let entries = crate::note_disk::browse_documents(BrowsePermit(()));
-                        scene.browser = Some(NoteBrowser { entries });
+                        scene.browser = Some(NoteBrowser::new(entries));
                         scene.drag = None;
                         crate::serial::write_line("SORVETH NOTE BROWSER: opened");
                     }
@@ -1381,20 +1440,16 @@ mod tests {
                 state: names::NameState::Named,
             })
         };
-        let browser = NoteBrowser {
-            entries: [label(DocumentId::First), label(DocumentId::Second)],
-        };
+        let browser = NoteBrowser::new([label(DocumentId::First), label(DocumentId::Second)]);
         assert_eq!(browser.select(0), Some(DocumentId::First));
         assert_eq!(browser.select(1), Some(DocumentId::Second));
         assert_eq!(browser.select(2), None);
-        let blocked = NoteBrowser {
-            entries: [BrowseEntry::Empty, BrowseEntry::Refused],
-        };
+        let blocked = NoteBrowser::new([BrowseEntry::Empty, BrowseEntry::Refused]);
         assert_eq!(blocked.select(0), None);
         assert_eq!(blocked.select(1), None);
         let mut scene = Scene::default();
         scene.browser = Some(browser);
-        scene.pointer_event(
+        let _ = scene.pointer_event(
             PointerEvent {
                 dx: 250,
                 dy: 110,
@@ -1427,6 +1482,38 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "qemu-note-editor")]
+    #[test]
+    fn browser_pointer_requires_matching_press_release_and_never_drags_window() {
+        let mut scene = Scene::default();
+        scene.browser = Some(NoteBrowser::new([BrowseEntry::Empty, BrowseEntry::Refused]));
+        let mut event = |dx, dy, left| scene.pointer_event(PointerEvent { dx, dy, left }, 800, 600);
+        // Pointer starts at (200,0). The modal begins at (226,150).
+        assert_eq!(event(120, 194, false), None);
+        assert_eq!(event(0, 0, true), None);
+        assert_eq!(event(0, 41, true), None); // drag across rows cancels
+        assert_eq!(event(0, 0, false), None);
+        assert_eq!(event(0, 0, true), None);
+        assert_eq!(
+            event(0, 0, false),
+            Some(Action::OpenNote(DocumentId::Second))
+        );
+        assert_eq!(event(0, -41, false), None);
+        assert_eq!(event(0, 0, true), None);
+        assert_eq!(event(0, 0, false), Some(Action::BrowseFirst));
+        assert_eq!(event(-120, 0, false), None); // outside modal
+        assert_eq!(event(0, 0, true), None);
+        assert_eq!(event(120, 84, true), None); // enter while held
+        assert_eq!(event(0, 0, false), None);
+        assert_eq!(event(0, 0, true), None);
+        assert_eq!(event(0, 0, false), Some(Action::CloseFocused));
+        assert_eq!(scene.focused(), Some(0));
+        assert!(scene.drag.is_none());
+        assert_eq!(scene.position(0, 800, 600), (220, 99));
+        assert_eq!(scene.browser.as_ref().unwrap().select(0), None);
+        assert_eq!(scene.browser.as_ref().unwrap().select(1), None);
+    }
+
     #[test]
     fn ps2_packets_decode_signed_axes_and_keep_button_on_overflow() {
         let mut mouse = Mouse::default();
@@ -1457,7 +1544,7 @@ mod tests {
     fn pointer_raises_visible_window_and_drag_is_local_to_one_space() {
         let mut scene = Scene::default();
         scene.apply(Action::FocusNext);
-        scene.pointer_event(
+        let _ = scene.pointer_event(
             PointerEvent {
                 dx: 30,
                 dy: 110,
@@ -1466,7 +1553,7 @@ mod tests {
             800,
             600,
         );
-        scene.pointer_event(
+        let _ = scene.pointer_event(
             PointerEvent {
                 dx: 0,
                 dy: 0,
@@ -1476,7 +1563,7 @@ mod tests {
             600,
         );
         assert_eq!(scene.focus[0], 0);
-        scene.pointer_event(
+        let _ = scene.pointer_event(
             PointerEvent {
                 dx: 53,
                 dy: 37,
@@ -1485,7 +1572,7 @@ mod tests {
             800,
             600,
         );
-        scene.pointer_event(
+        let _ = scene.pointer_event(
             PointerEvent {
                 dx: 0,
                 dy: 0,
