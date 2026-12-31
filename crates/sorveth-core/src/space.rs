@@ -36,6 +36,10 @@ enum Action {
     BrowseNotes,
     #[cfg(feature = "qemu-note-editor")]
     BrowseFirst,
+    #[cfg(feature = "qemu-note-editor")]
+    BrowseNew,
+    #[cfg(feature = "qemu-note-editor")]
+    CreateNote(DocumentId),
 }
 
 // This capability has no app mailbox representation. Its fields are
@@ -120,6 +124,7 @@ pub(crate) enum BrowseEntry {
 struct NoteBrowser {
     entries: [BrowseEntry; 2],
     pressed_row: Option<usize>,
+    creating: bool,
 }
 
 #[cfg(feature = "qemu-note-editor")]
@@ -128,6 +133,14 @@ impl NoteBrowser {
         Self {
             entries,
             pressed_row: None,
+            creating: false,
+        }
+    }
+
+    fn for_creation(entries: [BrowseEntry; 2]) -> Self {
+        Self {
+            creating: true,
+            ..Self::new(entries)
         }
     }
 
@@ -167,12 +180,20 @@ impl NoteBrowser {
         None
     }
 
-    fn select(&self, row: usize) -> Option<DocumentId> {
-        match self.entries.get(row)? {
-            BrowseEntry::Saved(label) => Some(label.id),
+    fn select(&self, row: usize) -> Option<Action> {
+        match (self.creating, self.entries.get(row)?) {
+            (false, BrowseEntry::Saved(label)) => Some(Action::OpenNote(label.id)),
+            (true, BrowseEntry::Empty) => Some(Action::CreateNote(
+                [DocumentId::First, DocumentId::Second][row],
+            )),
             _ => None,
         }
     }
+}
+
+#[cfg(feature = "qemu-note-editor")]
+fn can_create_blank(doc: &crate::note_editor::Document) -> bool {
+    doc.generation() == 0 && doc.name_revision() == Ok(None)
 }
 
 trait Surface {
@@ -316,7 +337,9 @@ impl Scene {
             | Action::NoteRename
             | Action::RenameConfirm
             | Action::BrowseNotes
-            | Action::BrowseFirst => {}
+            | Action::BrowseFirst
+            | Action::BrowseNew
+            | Action::CreateNote(_) => {}
         }
     }
 
@@ -422,6 +445,7 @@ impl Scene {
         #[cfg(feature = "qemu-note-editor")]
         if self.active == 0 {
             surface.text(16, height - 142, "F7 SAVED NOTES", 1, FOCUSED);
+            surface.text(16, height - 158, "F8 NEW NOTE", 1, FOCUSED);
         }
         #[cfg(feature = "qemu-note-editor")]
         if self.note_focused() {
@@ -521,7 +545,17 @@ impl Scene {
             let y = height / 4;
             surface.rect(x, y, width / 2, 142, FOCUSED);
             surface.rect(x + 2, y + 2, width / 2 - 4, 138, INK);
-            surface.text(x + 12, y + 12, "SAVED NOTES", 2, FOCUSED);
+            surface.text(
+                x + 12,
+                y + 12,
+                if browser.creating {
+                    "NEW NOTE"
+                } else {
+                    "SAVED NOTES"
+                },
+                2,
+                FOCUSED,
+            );
             for (row, entry) in browser.entries.iter().enumerate() {
                 let top = y + 35 + row as u32 * 41;
                 let (label, state) = match entry {
@@ -545,9 +579,13 @@ impl Scene {
                     FOCUSED,
                 );
                 surface.text(x + 92, top + 17, state, 1, TEXT);
-                if matches!(entry, BrowseEntry::Saved(_)) {
-                    surface.text(x + 220, top + 17, "CLICK TO OPEN", 1, FOCUSED);
-                }
+                let hint = match (browser.creating, entry) {
+                    (false, BrowseEntry::Saved(_)) => "CLICK TO OPEN",
+                    (true, BrowseEntry::Empty) => "CLICK TO CREATE",
+                    (true, BrowseEntry::Saved(_)) => "ALREADY SAVED",
+                    _ => "",
+                };
+                surface.text(x + 220, top + 17, hint, 1, FOCUSED);
             }
             surface.text(x + 12, y + 122, "ESC CANCEL OR CLICK HERE", 1, TEXT);
         }
@@ -657,6 +695,10 @@ impl Keyboard {
         #[cfg(feature = "qemu-note-editor")]
         if byte == if self.translated { 0x41 } else { 0x83 } {
             return Some(Action::BrowseNotes);
+        }
+        #[cfg(feature = "qemu-note-editor")]
+        if byte == if self.translated { 0x42 } else { 0x0a } {
+            return Some(Action::BrowseNew);
         }
         #[cfg(feature = "qemu-note-editor")]
         if self.browsing && byte == if self.translated { 0x3b } else { 0x05 } {
@@ -898,25 +940,29 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         _ => None,
                     };
                     let Some(row) = row else { continue };
-                    let Some(id) = browser.select(row) else {
+                    let Some(selection) = browser.select(row) else {
                         crate::serial::write_line("SORVETH NOTE BROWSER: selection refused");
                         continue;
                     };
                     scene.browser = None;
                     crate::serial::write_line("SORVETH NOTE BROWSER: identity selected");
-                    Action::OpenNote(id)
+                    selection
                 } else {
                     action
                 };
                 let mut handled = true;
                 match action {
-                    Action::BrowseNotes if scene.active == 0 => {
+                    Action::BrowseNotes | Action::BrowseNew if scene.active == 0 => {
                         let entries = crate::note_disk::browse_documents(BrowsePermit(()));
-                        scene.browser = Some(NoteBrowser::new(entries));
+                        scene.browser = Some(if action == Action::BrowseNew {
+                            NoteBrowser::for_creation(entries)
+                        } else {
+                            NoteBrowser::new(entries)
+                        });
                         scene.drag = None;
                         crate::serial::write_line("SORVETH NOTE BROWSER: opened");
                     }
-                    Action::BrowseNotes | Action::BrowseFirst => {}
+                    Action::BrowseNotes | Action::BrowseFirst | Action::BrowseNew => {}
                     Action::NoteRename if scene.note_focused() => {
                         scene.rename = RenameDialog::start(scene.note.as_ref().unwrap());
                         scene.drag = None;
@@ -927,10 +973,13 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                             crate::serial::write_line("SORVETH NOTE RENAME: refused");
                         }
                     }
-                    Action::OpenNote(document) if scene.active == 0 => {
+                    Action::OpenNote(document) | Action::CreateNote(document)
+                        if scene.active == 0 =>
+                    {
+                        let creating = matches!(action, Action::CreateNote(_));
                         if let Some(doc) = scene.note.as_ref() {
                             scene.focus[0] = 0;
-                            if doc.id() != document {
+                            if creating || doc.id() != document {
                                 scene.note_status = if doc.dirty() {
                                     "SAVE OR F3 DISCARD"
                                 } else {
@@ -948,6 +997,12 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                             match request_note_storage(&mut session, StorageIntent::Open)
                                 .and_then(crate::note_disk::open_document)
                                 .and_then(|doc| {
+                                    // Creation is a trusted UI intent, never an overwrite.
+                                    // Recheck a blank body and blank metadata after the
+                                    // read-only browser snapshot, under the scoped Open.
+                                    if creating && !can_create_blank(&doc) {
+                                        return Err(());
+                                    }
                                     session.load_draft(&doc)?;
                                     Ok(doc)
                                 }) {
@@ -955,6 +1010,11 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                                     let restored = doc.generation() != 0;
                                     scene.show_note(doc);
                                     note_session = Some(session);
+                                    if creating {
+                                        crate::serial::write_line(
+                                            "SORVETH NOTE CREATE: blank draft opened",
+                                        );
+                                    }
                                     crate::serial::write_line(match document {
                                         DocumentId::First => "SORVETH NOTE EDITOR: selected first",
                                         DocumentId::Second => {
@@ -979,7 +1039,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                             }
                         }
                     }
-                    Action::OpenNote(_) => {}
+                    Action::OpenNote(_) | Action::CreateNote(_) => {}
                     Action::NoteChar(ch) if scene.note_focused() => {
                         let doc = scene.note.as_mut().unwrap();
                         use crate::note_editor::{EditResult, Event};
@@ -1441,12 +1501,28 @@ mod tests {
             })
         };
         let browser = NoteBrowser::new([label(DocumentId::First), label(DocumentId::Second)]);
-        assert_eq!(browser.select(0), Some(DocumentId::First));
-        assert_eq!(browser.select(1), Some(DocumentId::Second));
+        assert_eq!(browser.select(0), Some(Action::OpenNote(DocumentId::First)));
+        assert_eq!(
+            browser.select(1),
+            Some(Action::OpenNote(DocumentId::Second))
+        );
         assert_eq!(browser.select(2), None);
         let blocked = NoteBrowser::new([BrowseEntry::Empty, BrowseEntry::Refused]);
         assert_eq!(blocked.select(0), None);
         assert_eq!(blocked.select(1), None);
+        let create = NoteBrowser::for_creation([BrowseEntry::Empty, BrowseEntry::Refused]);
+        assert_eq!(
+            create.select(0),
+            Some(Action::CreateNote(DocumentId::First))
+        );
+        assert_eq!(create.select(1), None);
+        let create = NoteBrowser::for_creation([label(DocumentId::First), BrowseEntry::Empty]);
+        assert_eq!(create.select(0), None);
+        assert_eq!(
+            create.select(1),
+            Some(Action::CreateNote(DocumentId::Second))
+        );
+        assert_eq!(create.select(2), None);
         let mut scene = Scene::default();
         scene.browser = Some(browser);
         let _ = scene.pointer_event(
@@ -1466,6 +1542,10 @@ mod tests {
                 ..Keyboard::default()
             };
             assert_eq!(keyboard.feed(f7), Some(Action::BrowseNotes));
+            assert_eq!(
+                keyboard.feed(if translated { 0x42 } else { 0x0a }),
+                Some(Action::BrowseNew)
+            );
             assert_eq!(keyboard.feed(f1), None);
             keyboard.browsing = true;
             assert_eq!(keyboard.feed(f1), Some(Action::BrowseFirst));
@@ -1480,6 +1560,39 @@ mod tests {
                 assert_eq!(keyboard.feed(f7 | 0x80), None);
             }
         }
+    }
+
+    #[cfg(feature = "qemu-note-editor")]
+    #[test]
+    fn creation_rechecks_committed_body_and_metadata_after_selection() {
+        use crate::note_editor::Document;
+        use sorveth_note::{Error, Revision};
+        let id = DocumentId::First;
+        let mut blank = Document::from_revision(id, None).unwrap();
+        assert!(can_create_blank(&blank));
+        blank
+            .set_name_revision(
+                id,
+                Ok(Some(names::Revision {
+                    generation: 1,
+                    name: names::Name::new("ORPHAN").unwrap(),
+                })),
+            )
+            .unwrap();
+        assert!(!can_create_blank(&blank));
+        blank
+            .set_name_revision(id, Err(Error::Incompatible))
+            .unwrap();
+        assert!(!can_create_blank(&blank));
+        let committed = Document::from_revision(
+            id,
+            Some(Revision {
+                generation: 1,
+                text: "",
+            }),
+        )
+        .unwrap();
+        assert!(!can_create_blank(&committed)); // saved empty content is still occupied
     }
 
     #[cfg(feature = "qemu-note-editor")]

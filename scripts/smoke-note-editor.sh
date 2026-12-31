@@ -39,7 +39,7 @@ cleanup() {
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
     mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor"
-    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign rename-first rename-second rename-restart rename-invalid rename-foreign browse-saved browse-invalid browse-foreign browse-empty browse-wrong; do
+    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign rename-first rename-second rename-restart rename-invalid rename-foreign browse-saved browse-invalid browse-foreign browse-empty browse-wrong create-cancel create-save create-restart create-wrong create-orphan; do
       [[ -d "$TMP/$run" ]] || continue
       mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor/$run"
       find "$TMP/$run" -maxdepth 1 -type f \( -name '*.log' -o -name '*.png' -o -name '*.ppm' \) \
@@ -269,3 +269,39 @@ sha256sum -c "$TMP/blank.sha"
 boot browse-wrong "$TMP/rename-native.img" SVNOTE-WRONG-DEVICE
 sha256sum -c "$TMP/rename-native.sha"
 echo "Native saved-note browser selection, fallback and read-only guards passed"
+
+# Explicit new-note selection is separate from F7 saved selection.
+cp "$TMP/blank.img" "$TMP/create-native.img"
+sha256sum "$TMP/create-native.img" > "$TMP/create-native-blank.sha"
+boot create-cancel "$TMP/create-native.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/create-native-blank.sha"
+boot create-wrong "$TMP/create-native.img" SVNOTE-WRONG-DEVICE
+sha256sum -c "$TMP/create-native-blank.sha"
+# Orphaned name metadata cannot advertise an empty body as creatable.
+python3 - "$TMP/blank.img" "$TMP/rename-native.img" "$TMP/create-orphan.img" <<'PYVERIFY'
+import pathlib, sys
+blank, named = [pathlib.Path(p).read_bytes() for p in sys.argv[1:3]]
+assert not any(blank) and any(named[2048:3072])
+pathlib.Path(sys.argv[3]).write_bytes(blank[:2048] + named[2048:3072] + blank[3072:])
+PYVERIFY
+sha256sum "$TMP/create-orphan.img" > "$TMP/create-orphan.sha"
+boot create-orphan "$TMP/create-orphan.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/create-orphan.sha"
+boot create-save "$TMP/create-native.img" SVNOTE-VM-DATA-ONLY
+python3 - "$TMP/create-native.img" <<'PYVERIFY'
+import pathlib, struct, sys, zlib
+disk = pathlib.Path(sys.argv[1]).read_bytes()
+assert len(disk) == 2 * 1024 * 1024
+assert not any(disk[:1024]) and not any(disk[1536:])
+slot = bytearray(disk[1024:1536])
+assert slot[:8] == b"SVNOT2\r\n"
+version, length, generation, checksum = struct.unpack_from("<HHII", slot, 8)
+assert (version, generation, length) == (1, 1, 6)
+assert slot[20:26] == b"NOTE 2" and not any(slot[26:])
+slot[16:20] = b"\0" * 4
+assert zlib.crc32(slot) == checksum
+PYVERIFY
+sha256sum "$TMP/create-native.img" > "$TMP/create-native.sha"
+boot create-restart "$TMP/create-native.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/create-native.sha"
+echo "Native explicit new-note selection, protected existing records and fresh boot passed"

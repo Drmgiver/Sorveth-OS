@@ -500,7 +500,15 @@ pub(crate) fn browse_documents(
             .map_err(|_| sorveth_note::Error::NoIntactCopy)
             .and_then(|slots| sorveth_note::open_document(id, &slots).map(|r| r.is_some()));
         match body {
-            Ok(false) => BrowseEntry::Empty,
+            // Orphaned, invalid, or unreadable name metadata must not
+            // advertise the identity as a fresh blank document.
+            Ok(false) => match unsafe { disk.read_names(id) }
+                .map_err(|_| sorveth_note::Error::NoIntactCopy)
+                .and_then(|slots| names::open(id, &slots))
+            {
+                Ok(None) => BrowseEntry::Empty,
+                _ => BrowseEntry::Refused,
+            },
             Err(_) => BrowseEntry::Refused,
             Ok(true) => {
                 let name = unsafe { disk.read_names(id) }

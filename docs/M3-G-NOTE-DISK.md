@@ -72,3 +72,20 @@ and refused entries do not grant document access, and the existing
 open-session and unsaved-draft guards still apply. The guest test uses
 real relative PS/2 pointer events and checks actual named note contents,
 cancelled drags, outside presses, refusal and unchanged whole-disk hashes.
+
+### M3-V: explicit new-note intent
+
+F8 opens a separate trusted New Note picker in Studio, with the same
+keyboard and matched pointer gestures as F7. A saved row cannot create
+a new draft; only a blank content pair and blank name pair qualify.
+Unreadable, foreign, damaged or orphaned metadata is refused. The
+selection carries the fixed document identity, not a name or sector.
+The existing scoped Open is revalidated for generation zero and no
+name revision before loading a draft. Creating is not itself a write:
+the existing explicit Save is still required. An already-open note
+blocks creation, preserving a dirty draft. A new document becomes
+visible through F7 after saving. The independent guest checks exercise
+cancel, keyboard/pointer selection, dirty-draft refusal, saved-row and
+wrong-device refusal, orphaned metadata, one exact first-generation
+write and separate reboot, with full-disk verification. Capacity
+remains two fixed identities; no general-purpose filesystem yet.

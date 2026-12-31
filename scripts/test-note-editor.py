@@ -12,6 +12,7 @@ spec=importlib.util.spec_from_file_location("space_test",Path(__file__).with_nam
 space=importlib.util.module_from_spec(spec);spec.loader.exec_module(space)
 EXPECTED="NOTE 27"
 GLYPHS={
+    "W":[17,17,17,21,21,21,10],"K":[17,18,20,24,20,18,17],
     "I":[31,4,4,4,4,4,31],"R":[30,17,17,30,20,18,17],"M":[17,27,21,21,17,17,17],
     "L":[16,16,16,16,16,16,31],"1":[4,12,4,4,4,4,14],
     "N":[17,25,21,19,17,17,17],"O":[14,17,17,17,17,17,14],
@@ -67,8 +68,18 @@ def check_rename_dialog(path,expected):
                             at=((y+row*2+dy)*w+x+i*12+col*2+dx)*3
                             assert int.from_bytes(data[at:at+3],"big")==color,(text,i,ch,row,col)
 
-def check_browser(path,labels,states):
+def check_browser(path,labels,states,title=None):
     w,h,data=space.read_ppm(path)
+    if title is not None:
+        x,y=w//4+38,h//4+12
+        for i,ch in enumerate(title):
+            for r,mask in enumerate(GLYPHS[ch]):
+                for col in range(6):
+                    color=0x49dfc2 if col<5 and mask & (1<<(4-col)) else 0x121e2f
+                    for dy in range(2):
+                        for dx in range(2):
+                            at=((y+r*2+dy)*w+x+i*12+col*2+dx)*3
+                            assert int.from_bytes(data[at:at+3],"big")==color,(title,i,ch,r,col)
     for row,label in enumerate(labels):
         x,y=w//4+38,h//4+35+row*41
         for i,ch in enumerate(label.ljust(18)):
@@ -117,6 +128,86 @@ def main(folder,mode):
                 space.save_png(path,folder/(name+".png"))
             cmd("qmp_capabilities")
             wait("SORVETH SPACE PROBE: ready")
+            if mode.startswith("create-"):
+                opened="SORVETH NOTE BROWSER: opened"
+                refused="SORVETH NOTE BROWSER: selection refused"
+                cancel="SORVETH NOTE BROWSER: cancelled"
+                close="SORVETH SPACE PROBE: studio resources"
+                blank="SORVETH NOTE EDITOR: blank"
+                edit="SORVETH NOTE CLIENT: linked edit accepted"
+                def listing(name,labels,states,title="NEW NOTE"):
+                    path=folder/(name+".ppm")
+                    cmd("screendump",{"filename":str(path)})
+                    check_browser(path,labels,states,title)
+                    space.save_png(path,folder/(name+".png"))
+                empty=("EMPTY SLOT","EMPTY SLOT")
+                unsaved=("NOT SAVED","NOT SAVED")
+                mixed=("EMPTY SLOT","LOCAL NOTE 2")
+                mixed_states=("NOT SAVED","LEGACY NAME")
+                opens=saves=reloads=edits=creates=0
+                key("f8",opened)
+                if mode=="create-wrong":
+                    listing("wrong-device",("UNAVAILABLE","UNAVAILABLE"),("STORAGE REFUSED","STORAGE REFUSED"))
+                    key("f1",refused);key("f5",refused);key("esc",cancel)
+                elif mode=="create-orphan":
+                    listing("orphan-metadata",("UNAVAILABLE","EMPTY SLOT"),("STORAGE REFUSED","NOT SAVED"))
+                    key("f1",refused);key("esc",cancel)
+                elif mode=="create-cancel":
+                    listing("blank-picker",empty,unsaved)
+                    key("esc",cancel)
+                    key("f8",opened)
+                    key("f1",blank)
+                    capture("blank-first","",status="NEW NOTE")
+                    key("esc",close)
+                    opens=creates=1
+                elif mode=="create-save":
+                    listing("blank-picker",empty,unsaved)
+                    # A matched mouse click creates the second identity.
+                    w,h,_=space.read_ppm(folder/"blank-picker.ppm")
+                    px,py=w//4,0
+                    while (px,py)!=(w*3//4-20,h//4+85):
+                        dx=max(-80,min(80,w*3//4-20-px));dy=max(-80,min(80,h//4+85-py))
+                        offset=len(log.read_text(errors="replace"))
+                        cmd("input-send-event",{"events":[{"type":"rel","data":{"axis":a,"value":v}}
+                            for a,v in (("x",dx),("y",dy)) if v]})
+                        wait("SORVETH SPACE PROBE: pointer move",offset)
+                        px+=dx;py+=dy
+                    for down in (True,False):
+                        offset=len(log.read_text(errors="replace"))
+                        cmd("input-send-event",{"events":[{"type":"btn","data":{"button":"left","down":down}}]})
+                        wait("SORVETH SPACE PROBE: pointer "+("press" if down else "release"),offset)
+                    wait(blank,offset);time.sleep(.20)
+                    capture("blank-second","",status="NEW NOTE",identity=2)
+                    for ch in "NOTE 2":key("spc" if ch==" " else ch.lower(),edit)
+                    key("f8",opened)
+                    key("f1","SORVETH NOTE EDITOR: document switch refused")
+                    capture("dirty-create-refused","NOTE 2","SAVE OR F3 DISCARD",2)
+                    key("f2","SORVETH NOTE EDITOR: saved and verified")
+                    capture("created-saved","NOTE 2","SAVED TO DISK",2)
+                    key("esc",close)
+                    key("f8",opened)
+                    listing("occupied-slot",mixed,mixed_states)
+                    key("f5",refused);key("esc",cancel)
+                    opens=creates=saves=1;edits=6
+                elif mode=="create-restart":
+                    listing("occupied-after-reboot",mixed,mixed_states)
+                    key("f5",refused);key("esc",cancel)
+                    key("f7",opened)
+                    listing("saved-after-reboot",mixed,mixed_states,"SAVED NOTES")
+                    key("f5","SORVETH NOTE EDITOR: recovered")
+                    capture("recovered-second","NOTE 2","LOADED FROM DISK",2)
+                    key("esc",close)
+                    opens=1
+                else:
+                    raise AssertionError(mode)
+                markers=log.read_text(errors="replace")
+                for intent,count in (("open",opens),("save",saves),("reload",reloads)):
+                    assert markers.count(f"SORVETH NOTE SERVICE: {intent} authorized")==count
+                assert markers.count("SORVETH NOTE CREATE: blank draft opened")==creates
+                assert markers.count(edit)==edits
+                assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*opens
+                cmd("quit")
+                return
             if mode.startswith("browse-"):
                 opened="SORVETH NOTE BROWSER: opened"
                 refused="SORVETH NOTE BROWSER: selection refused"
