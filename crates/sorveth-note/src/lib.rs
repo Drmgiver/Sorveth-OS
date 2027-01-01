@@ -3,6 +3,7 @@
 //! Experimental bounded pairs of slots for portable UTF-8 notes. This crate only
 //! plans writes; it has no disk access and cannot grant any storage authority.
 
+pub mod catalog;
 pub mod names;
 
 pub const SLOT_SIZE: usize = 512;
