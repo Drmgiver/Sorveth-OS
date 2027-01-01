@@ -577,10 +577,19 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     crate::serial::write_line(
         "SORVETH M2-K.3a: process mappings recreated from zeroed next-generation frames",
     );
-    #[cfg(feature = "qemu-catalog-note-client")]
+    #[cfg(all(
+        feature = "qemu-catalog-note-client",
+        not(feature = "qemu-catalog-space")
+    ))]
     crate::note_disk::catalog_note_probe();
 
-    #[cfg(all(feature = "qemu-space", not(feature = "qemu-catalog-note-client")))]
+    #[cfg(all(
+        feature = "qemu-space",
+        any(
+            not(feature = "qemu-catalog-note-client"),
+            feature = "qemu-catalog-space"
+        )
+    ))]
     {
         // The experiment's dynamic-root audit still depends on the
         // bootstrap mappings being registered. Leave both roots idle;
@@ -590,6 +599,9 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
             crate::halt_forever();
         };
         crate::serial::write_line("SORVETH SPACE PROBE: linked Board client frame accepted");
+        #[cfg(feature = "qemu-catalog-space")]
+        crate::note_disk::catalog_space_run(&boot.framebuffer, frame);
+        #[cfg(not(feature = "qemu-catalog-space"))]
         crate::space::run(&boot.framebuffer, frame);
     }
 

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+qemu-catalog-space = ["qemu-catalog-note-client"]
 qemu-space = ["qemu-user"]
 qemu-storage-catalog = ["dep:sorveth-note"]
 qemu-catalog-note-client = ["qemu-storage-catalog", "qemu-note-editor"]

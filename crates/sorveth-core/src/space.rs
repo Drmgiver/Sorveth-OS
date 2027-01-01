@@ -4,6 +4,10 @@
 #[cfg(feature = "qemu-note-editor")]
 use sorveth_note::{names, DocumentId};
 
+#[cfg(feature = "qemu-catalog-space")]
+#[path = "catalog_space.rs"]
+mod catalog_ui;
+
 const DESK: u32 = 0x101827;
 const RAIL: u32 = 0x1d2a3c;
 const FOCUSED: u32 = 0x49dfc2;
@@ -245,6 +249,8 @@ struct Scene {
     rename: Option<RenameDialog>,
     #[cfg(feature = "qemu-note-editor")]
     browser: Option<NoteBrowser>,
+    #[cfg(feature = "qemu-catalog-space")]
+    catalog: catalog_ui::View,
 }
 
 impl Default for Scene {
@@ -266,6 +272,8 @@ impl Default for Scene {
             rename: None,
             #[cfg(feature = "qemu-note-editor")]
             browser: None,
+            #[cfg(feature = "qemu-catalog-space")]
+            catalog: catalog_ui::View::default(),
         }
     }
 }
@@ -345,7 +353,10 @@ impl Scene {
 
     #[cfg(feature = "qemu-note-editor")]
     fn note_focused(&self) -> bool {
-        self.active == 0 && self.focused() == Some(0) && self.note.is_some()
+        let open = self.note.is_some();
+        #[cfg(feature = "qemu-catalog-space")]
+        let open = open || self.catalog.note.is_some();
+        self.active == 0 && self.focused() == Some(0) && open
     }
 
     #[cfg(feature = "qemu-note-editor")]
@@ -381,6 +392,13 @@ impl Scene {
         let x = (x as i32 + event.dx).clamp(0, w as i32 - 1) as u32;
         let y = (y as i32 + event.dy).clamp(0, h as i32 - 1) as u32;
         self.pointer = Some((x, y));
+        #[cfg(feature = "qemu-catalog-space")]
+        if let Some(browser) = self.catalog.browser.as_mut() {
+            let action = browser.pointer(x, y, w, h, event.left, self.pressed);
+            self.pressed = event.left;
+            self.drag = None;
+            return action;
+        }
         #[cfg(feature = "qemu-note-editor")]
         if let Some(browser) = self.browser.as_mut() {
             let action = browser.pointer(NoteBrowser::hit(x, y, w, h), event.left, self.pressed);
@@ -442,12 +460,12 @@ impl Scene {
         }
         surface.text(16, height - 78, "TAB FOCUS", 1, TEXT);
         surface.text(16, height - 62, "F4 SWITCH SPACE", 1, TEXT);
-        #[cfg(feature = "qemu-note-editor")]
+        #[cfg(all(feature = "qemu-note-editor", not(feature = "qemu-catalog-space")))]
         if self.active == 0 {
             surface.text(16, height - 142, "F7 SAVED NOTES", 1, FOCUSED);
             surface.text(16, height - 158, "F8 NEW NOTE", 1, FOCUSED);
         }
-        #[cfg(feature = "qemu-note-editor")]
+        #[cfg(all(feature = "qemu-note-editor", not(feature = "qemu-catalog-space")))]
         if self.note_focused() {
             surface.text(16, height - 110, "F6 RENAME", 1, FOCUSED);
             surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
@@ -459,6 +477,16 @@ impl Scene {
                 if self.note_status == "STORAGE REFUSED" {
                     surface.text(16, height - 110, "STORAGE REFUSED", 1, TEXT);
                 }
+            }
+        }
+        #[cfg(feature = "qemu-catalog-space")]
+        if self.active == 0 {
+            surface.text(16, height - 142, "F7 SAVED FILES", 1, FOCUSED);
+            if self.note_focused() {
+                surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
+                surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
+            } else if self.catalog.note.is_none() {
+                surface.text(16, height - 110, self.catalog.status, 1, TEXT);
             }
         }
         #[cfg(feature = "qemu-note-editor")]
@@ -499,6 +527,11 @@ impl Scene {
                 2,
                 if id == focused { INK } else { TEXT },
             );
+            #[cfg(feature = "qemu-catalog-space")]
+            if let (0, 0, Some(note)) = (self.active, id, &self.catalog.note) {
+                note.draw(x, y, width, height, self.catalog.status, surface);
+                continue;
+            }
             #[cfg(feature = "qemu-note-editor")]
             if let (0, 0, Some(note)) = (self.active, id, &self.note) {
                 surface.text(x + 14, y + 36, note.label(), 2, FOCUSED);
@@ -595,6 +628,10 @@ impl Scene {
                 1,
                 TEXT,
             );
+        }
+        #[cfg(feature = "qemu-catalog-space")]
+        if let Some(browser) = &self.catalog.browser {
+            browser.draw(width, height, surface);
         }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
@@ -707,6 +744,19 @@ impl Keyboard {
         if byte == if self.translated { 0x42 } else { 0x0a } {
             return Some(Action::BrowseNew);
         }
+        #[cfg(feature = "qemu-catalog-space")]
+        if self.browsing {
+            let row = if self.translated {
+                [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09]
+            } else {
+                [0x16, 0x1e, 0x26, 0x25, 0x2e, 0x36, 0x3d, 0x3e]
+            }
+            .iter()
+            .position(|&scan| scan == byte);
+            if let Some(row) = row {
+                return Some(Action::BrowseRow(row));
+            }
+        }
         #[cfg(feature = "qemu-note-editor")]
         if self.browsing {
             let row = match (self.translated, byte) {
@@ -751,7 +801,14 @@ impl Keyboard {
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-space"))]
-pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
+pub(crate) fn run(
+    fb: &sorveth_abi::FramebufferInfo,
+    board: ClientFrame,
+    #[cfg(feature = "qemu-catalog-space")] service: &mut crate::catalog_service::Service<
+        '_,
+        crate::note_disk::CatalogDisk,
+    >,
+) -> ! {
     use core::arch::asm;
 
     fn read(port: u16) -> u8 {
@@ -859,7 +916,9 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
     let mut mouse = Mouse::default();
     scene.draw(fb.width, fb.height, &mut surface);
     crate::serial::write_line("SORVETH SPACE PROBE: ready");
-    #[cfg(feature = "qemu-note-editor")]
+    #[cfg(feature = "qemu-catalog-space")]
+    let mut catalog_controller = catalog_ui::Controller::default();
+    #[cfg(all(feature = "qemu-note-editor", not(feature = "qemu-catalog-space")))]
     let mut note_session: Option<crate::process_roots::NoteSession> = None;
     loop {
         let status = read(0x64);
@@ -894,11 +953,20 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                 keyboard.editing = scene.note_focused();
                 keyboard.renaming = scene.rename.is_some();
                 keyboard.browsing = scene.browser.is_some();
+                #[cfg(feature = "qemu-catalog-space")]
+                {
+                    keyboard.browsing |= scene.catalog.browser.is_some();
+                }
             }
             keyboard.feed(byte)
         };
         if let Some(action) = action {
-            #[cfg(feature = "qemu-note-editor")]
+            #[cfg(feature = "qemu-catalog-space")]
+            if catalog_controller.handle(&mut scene, service, action) {
+                scene.draw(fb.width, fb.height, &mut surface);
+                continue;
+            }
+            #[cfg(all(feature = "qemu-note-editor", not(feature = "qemu-catalog-space")))]
             {
                 use crate::note_editor::StorageIntent;
                 use crate::process_roots::{request_note_storage, NoteSession};
@@ -1222,7 +1290,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                 scene.focus[0] = 0;
             }
             scene.apply(action);
-            #[cfg(feature = "qemu-note-editor")]
+            #[cfg(all(feature = "qemu-note-editor", not(feature = "qemu-catalog-space")))]
             if scene.note.is_none() {
                 if let Some(session) = note_session.take() {
                     if session.retire().is_none() {

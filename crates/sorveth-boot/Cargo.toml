@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [features]
+qemu-catalog-space = ["sorveth-core/qemu-catalog-space"]
 qemu-space = ["sorveth-core/qemu-space"]
 qemu-storage-catalog = ["sorveth-core/qemu-storage-catalog"]
 qemu-catalog-note-client = ["sorveth-core/qemu-catalog-note-client"]

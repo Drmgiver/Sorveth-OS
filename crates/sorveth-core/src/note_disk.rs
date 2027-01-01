@@ -17,7 +17,7 @@ const DRQ: u8 = 8;
 const ERROR: u8 = 0x21;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     Unsupported,
     WrongDevice,
     Timeout,
@@ -679,7 +679,7 @@ mod tests {
 }
 
 #[cfg(feature = "qemu-storage-catalog")]
-struct CatalogDisk(Disk, sorveth_note::catalog::Geometry);
+pub(crate) struct CatalogDisk(Disk, sorveth_note::catalog::Geometry);
 
 #[cfg(feature = "qemu-storage-catalog")]
 impl sorveth_note::catalog_io::BlockDevice for CatalogDisk {
@@ -1071,4 +1071,71 @@ mod catalog_note_fixture {
 #[cfg(feature = "qemu-catalog-note-client")]
 pub(crate) fn catalog_note_probe() -> ! {
     catalog_note_fixture::run()
+}
+
+// Independent GUI fixture; an unknown disk or nonblank unformatted media
+// never becomes a catalog. The fixed seed names belong only to the QEMU
+// test disk; a valid existing catalog is opened without provisioning.
+#[cfg(feature = "qemu-catalog-space")]
+pub(crate) fn catalog_space_run(
+    fb: &sorveth_abi::FramebufferInfo,
+    board: crate::space::ClientFrame,
+) -> ! {
+    use crate::catalog_service::Service;
+    use sorveth_note::{
+        catalog::{self, Geometry},
+        catalog_io::{self, Volume},
+    };
+    const SERIAL: &[u8; 20] = b"SVSPACE-CATALOG-ONLY";
+    fn bind() -> Result<CatalogDisk, Failure> {
+        let disk = unsafe { Disk::bind_serial(SERIAL) }?;
+        Ok(CatalogDisk(
+            disk,
+            Geometry::new(*b"SORVETH-SPACE-01", 4096).map_err(|_| Failure::Record)?,
+        ))
+    }
+    let mut disk = match bind() {
+        Ok(d) => d,
+        Err(Failure::WrongDevice) => {
+            crate::serial::write_line("SORVETH CATALOG SPACE: refused wrong device");
+            unsafe { out8(0xf4, 0x11) };
+            crate::halt_forever();
+        }
+        Err(_) => crate::halt_forever(),
+    };
+    fn mount(disk: &mut CatalogDisk) -> Result<Service<'_, CatalogDisk>, Failure> {
+        let mut volume = Volume::new(disk);
+        let fresh = match volume.catalog() {
+            Err(catalog_io::Error::Catalog(catalog::Error::Unformatted)) => {
+                volume.format_blank().map_err(|_| Failure::Record)?;
+                true
+            }
+            Ok(_) => false,
+            _ => return Err(Failure::Record),
+        };
+        let mut service = Service::new(volume).map_err(|_| Failure::Record)?;
+        if fresh {
+            for (name, bytes) in [
+                ("Alpha", &b"ALPHA"[..]),
+                ("Beta", &b"BETA"[..]),
+                ("Archive", &[0x99; 513][..]),
+            ] {
+                service
+                    .provision(name, bytes)
+                    .map_err(|_| Failure::Record)?;
+            }
+        }
+        Ok(service)
+    }
+    match mount(&mut disk) {
+        Ok(mut service) => {
+            crate::serial::write_line("SORVETH CATALOG SPACE: volume ready");
+            crate::space::run(fb, board, &mut service)
+        }
+        Err(_) => {
+            crate::serial::write_line("SORVETH CATALOG SPACE: refused invalid or nonblank volume");
+            unsafe { out8(0xf4, 0x12) };
+            crate::halt_forever();
+        }
+    }
 }
