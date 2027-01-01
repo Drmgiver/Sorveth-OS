@@ -42,3 +42,11 @@ PROJECT2/PROJECT metadata over the same HELLO extent, no extra sectors,
 and identical disk hash after restart. No delete UI or generic filesystem,
 physical hardware, install/recovery support yet. The new lifecycle
 QEMU gate is staged, not claimed verified until actual CI completes.
+
+Verified on exact head 3bae12c93e605cbe0a2170d7e5ca0943e9d23061,
+CI 53179792519: all three jobs succeeded. The diagnostic archive was
+independently downloaded and its SHA-256 matched
+f12445b9360122d022b4936f67793629bd27fd99b0c31f304ceb21b641c89bad.
+Actual guest frames for New Note, Rename and the renamed HELLO document
+after an independent restart replayed against their exact glyph witnesses,
+and serial logs confirmed the complete create/rename lifecycle.

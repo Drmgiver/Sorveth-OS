@@ -175,6 +175,91 @@ def management(mode,key,capture,output,cmd):
     cmd("quit")
 
 
+def deletion_browser(frame,title,files):
+    w,h,_=frame
+    x,y=w//4+26,h//4
+    glyphs(frame,title,x+8,y+8,2,MINT)
+    for row in range(8):
+        top=y+26+22*row
+        glyphs(frame,str(row+1),x+8,top,1,MINT)
+        if row>=len(files):
+            glyphs(frame,"EMPTY",x+20,top,1,TEXT)
+            continue
+        name,identity=files[row]
+        glyphs(frame,name,x+20,top,1,TEXT)
+        glyphs(frame,"ID",x+20,top+9,1,MINT)
+        glyphs(frame,str(identity),x+38,top+9,1,TEXT)
+        hint="DELETE FILE" if title=="DELETE FILES" else ("TOO LARGE" if identity==3 else "OPEN NOTE")
+        glyphs(frame,hint,x+112,top+9,1,MINT)
+
+
+def deletion_dialog(frame,typed,status,chosen):
+    check_name_dialog(frame,"DELETE FILE",typed,status,chosen)
+    w,h,_=frame
+    x,y=w//4+26,h//4
+    glyphs(frame,"REMOVE FILE  NO UNDO",x+8,y+94,1,TEXT)
+
+
+def deletion(mode,key,capture,output,cmd):
+    original=[("Alpha",1),("Beta",2),("Archive",3)]
+    remaining=[("Alpha",1),("Archive",3)]
+    def browser(name,title,files):
+        capture(name,lambda f: deletion_browser(f,title,files))
+    def dialog(name,typed,status,chosen):
+        capture(name,lambda f: deletion_dialog(f,typed,status,chosen))
+    if mode=="deletion-first":
+        # Active note (including a live unsaved draft) cannot be deleted.
+        key("f7","browser opened")
+        key("2","native note opened")
+        capture("beta-original",lambda f: check_note(f,"Beta","BETA","LOADED FROM DISK"))
+        key("x","native edit")
+        key("f11","browse refused active note")
+        capture("delete-active-refused",lambda f: check_note(f,"Beta","BETAX","CLOSE NOTE FIRST"))
+        key("f3","reloaded")
+        key("esc","note closed")
+        # Empty rows do not select a destructive target. Escape after
+        # even the exact typed confirmation must not publish anything.
+        key("f11","delete browser opened")
+        browser("delete-choose","DELETE FILES",original)
+        key("8","empty row refused")
+        key("1","delete dialog opened")
+        dialog("delete-alpha","", "TYPE DELETE",("Alpha",1))
+        for c in "delete":
+            key(c,"name edited")
+        dialog("delete-alpha-cancel","DELETE","ENTER TO CONFIRM",("Alpha",1))
+        key("esc","name cancelled")
+        key("f11","delete browser opened")
+        browser("delete-original-intact","DELETE FILES",original)
+        key("2","delete dialog opened")
+        dialog("delete-beta","", "TYPE DELETE",("Beta",2))
+        for c in "del":
+            key(c,"name edited")
+        key("ret","name refused")
+        dialog("delete-partial-refused","DEL","TYPE DELETE",("Beta",2))
+        for c in "ete":
+            key(c,"name edited")
+        dialog("delete-beta-confirm","DELETE","ENTER TO CONFIRM",("Beta",2))
+        key("ret","file deleted")
+    # Cold boot must see the deleted identity absent, not merely the
+    # presentation row removed. Archive still has identity 3 in row 2.
+    key("f7","browser opened")
+    browser("after-delete","SAVED FILES",remaining)
+    key("3","empty row refused")
+    key("1","native note opened")
+    capture("alpha-retained",lambda f: check_note(f,"Alpha","ALPHA","LOADED FROM DISK"))
+    key("esc","note closed")
+    key("f11","delete browser opened")
+    browser("remaining-identities","DELETE FILES",remaining)
+    key("esc","browser cancelled")
+    data=output()
+    assert data.count(MARK+"file deleted")==int(mode=="deletion-first")
+    expected=2 if mode=="deletion-first" else 1
+    for mark in ("SORVETH NOTE SESSION: created","SORVETH NOTE SESSION: retired",MARK+"native root reclaimed"):
+        assert data.count(mark)==expected,(mark,data.count(mark))
+    assert "SORVETH NOTE SERVICE: save authorized" not in data
+    cmd("quit")
+
+
 def main(folder, mode):
     log = folder/"serial.log"
     sock = folder/"qmp.sock"
@@ -217,6 +302,9 @@ def main(folder, mode):
             wait(MARK+"volume ready")
             if mode.startswith("management-"):
                 management(mode,key,capture,output,cmd)
+                return
+            if mode.startswith("deletion-"):
+                deletion(mode,key,capture,output,cmd)
                 return
             key("f7", "browser opened")
             w,h,_ = capture("catalog-browser", check_browser)

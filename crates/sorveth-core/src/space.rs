@@ -42,6 +42,8 @@ enum Action {
     BrowseRow(usize),
     #[cfg(feature = "qemu-note-editor")]
     BrowseNew,
+    #[cfg(feature = "qemu-catalog-space")]
+    DeleteFile,
     #[cfg(feature = "qemu-note-editor")]
     CreateNote(DocumentId),
 }
@@ -336,6 +338,8 @@ impl Scene {
             }
             Action::CloseFocused => self.close_focused(),
             Action::AdvanceBoard | Action::OpenBoard => {}
+            #[cfg(feature = "qemu-catalog-space")]
+            Action::DeleteFile => {}
             #[cfg(feature = "qemu-note-editor")]
             Action::OpenNote(_)
             | Action::NoteChar(_)
@@ -492,6 +496,7 @@ impl Scene {
                 surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
                 surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
             } else if self.catalog.note.is_none() {
+                surface.text(16, height - 174, "F11 DELETE FILE", 1, FOCUSED);
                 surface.text(16, height - 158, "F8 NEW NOTE", 1, FOCUSED);
                 surface.text(16, height - 126, "F6 RENAME FILE", 1, FOCUSED);
                 surface.text(16, height - 110, self.catalog.status, 1, TEXT);
@@ -759,6 +764,10 @@ impl Keyboard {
         #[cfg(feature = "qemu-catalog-space")]
         if byte == if self.translated { 0x40 } else { 0x0b } {
             return Some(Action::NoteRename);
+        }
+        #[cfg(feature = "qemu-catalog-space")]
+        if byte == if self.translated { 0x57 } else { 0x78 } {
+            return Some(Action::DeleteFile);
         }
         #[cfg(feature = "qemu-catalog-space")]
         if self.browsing {
@@ -1592,6 +1601,33 @@ mod tests {
         keyboard.renaming = true;
         assert_eq!(keyboard.feed(0x1c), Some(Action::RenameConfirm));
         assert_eq!(keyboard.feed(0x9c), None);
+    }
+
+    #[cfg(feature = "qemu-catalog-space")]
+    #[test]
+    fn delete_shortcut_is_distinct_from_existing_browser_keys() {
+        for (translated, f11) in [(true, 0x57), (false, 0x78)] {
+            let mut keyboard = Keyboard {
+                translated,
+                ..Keyboard::default()
+            };
+            assert_eq!(keyboard.feed(f11), Some(Action::DeleteFile));
+            if translated {
+                assert_eq!(keyboard.feed(f11 | 0x80), None);
+            } else {
+                assert_eq!(keyboard.feed(0xf0), None);
+                assert_eq!(keyboard.feed(f11), None);
+            }
+            keyboard.browsing = true;
+            assert_eq!(
+                keyboard.feed(if translated { 0x03 } else { 0x1e }),
+                Some(Action::BrowseRow(1))
+            );
+            assert_eq!(
+                keyboard.feed(if translated { 0x43 } else { 0x01 }),
+                Some(Action::BrowseRow(2))
+            );
+        }
     }
 
     #[cfg(feature = "qemu-note-editor")]

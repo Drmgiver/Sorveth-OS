@@ -38,7 +38,7 @@ cleanup() {
     wait "$QEMU_PID" 2>/dev/null || true
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
-    for mode in first restart wrong nonblank foreign management-first management-restart; do
+    for mode in first restart wrong nonblank foreign management-first management-restart deletion-first deletion-restart; do
       [[ -d "$TMP/$mode" ]] || continue
       dest="$SORVETH_QEMU_ARTIFACT_DIR/catalog-space/$mode"
       mkdir -p "$dest"
@@ -55,6 +55,7 @@ trap cleanup EXIT
 EFI="$PWD/target/x86_64-unknown-uefi/release/sorveth-boot.efi"
 truncate -s 2M "$TMP/data.img"
 truncate -s 2M "$TMP/management.img"
+truncate -s 2M "$TMP/deletion.img"
 truncate -s 2M "$TMP/wrong.img"
 truncate -s 2M "$TMP/nonblank.img"
 truncate -s 2M "$TMP/foreign.img"
@@ -153,3 +154,34 @@ boot management-restart "$TMP/management.img" SVSPACE-CATALOG-ONLY 0
 sha256sum -c "$TMP/management.sha"
 echo 'Native catalog create, rename, cancellation, no-overwrite and persistence verified'
 
+# Deletion has its own blank fixture. Preserve the old complete catalog
+# and the old data extent until the alternate catalog is retired; logical
+# deletion is not a promise of secure erasure.
+boot deletion-first "$TMP/deletion.img" SVSPACE-CATALOG-ONLY 0
+python3 - "$TMP/deletion.img" <<'PYDELETE'
+import pathlib,struct,sys,zlib
+disk=pathlib.Path(sys.argv[1]).read_bytes()
+expected=bytearray(2*1024*1024)
+files=[(1,2,b"ALPHA",b"Alpha"),(2,3,b"BETA",b"Beta"),(3,4,b"\x99"*513,b"Archive")]
+def meta(gen,removed):
+    s=bytearray(512);s[:8]=b"SVCAT1\r\n"
+    struct.pack_into("<H",s,8,1);s[12:28]=b"SORVETH-SPACE-01"
+    struct.pack_into("<IQI",s,28,4096,gen,4)
+    for i,(identity,lba,payload,name) in enumerate(files):
+        if identity==removed: continue
+        off=48+56*i
+        struct.pack_into("<IIII",s,off,identity,lba,len(payload),zlib.crc32(payload))
+        s[off+16:off+16+len(name)]=name
+    struct.pack_into("<I",s,44,zlib.crc32(s))
+    return s
+expected[:512]=meta(5,2)
+expected[512:1024]=meta(4,None)
+for _,lba,body,_ in files:
+    expected[lba*512:lba*512+len(body)]=body
+assert disk==expected,"deletion must change only selected catalog entry and revision, not unrelated data"
+print("Exact removed stable ID, retained alternate catalog, next ID and all data bytes verified")
+PYDELETE
+sha256sum "$TMP/deletion.img" > "$TMP/deletion.sha"
+boot deletion-restart "$TMP/deletion.img" SVSPACE-CATALOG-ONLY 0
+sha256sum -c "$TMP/deletion.sha"
+echo 'Native explicit deletion and independent cold boot verified'

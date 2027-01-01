@@ -48,15 +48,22 @@ fn decimal(mut id: u32) -> ([u8; 10], usize) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BrowserMode {
+    Open,
+    Rename,
+    Delete,
+}
+
 pub(super) struct Browser {
     entries: [Option<File>; MAX_FILES],
     baseline: Catalog,
-    renaming: bool,
+    mode: BrowserMode,
     pressed: Option<usize>,
 }
 
 impl Browser {
-    fn new(catalog: Catalog, renaming: bool) -> Self {
+    fn new(catalog: Catalog, mode: BrowserMode) -> Self {
         let mut entries = [None; MAX_FILES];
         for (slot, file) in entries.iter_mut().zip(catalog.files()) {
             *slot = Some(*file);
@@ -64,7 +71,7 @@ impl Browser {
         Self {
             entries,
             baseline: catalog,
-            renaming,
+            mode,
             pressed: None,
         }
     }
@@ -125,10 +132,10 @@ impl Browser {
         surface.text(
             x + 8,
             y + 8,
-            if self.renaming {
-                "RENAME FILES"
-            } else {
-                "SAVED FILES"
+            match self.mode {
+                BrowserMode::Open => "SAVED FILES",
+                BrowserMode::Rename => "RENAME FILES",
+                BrowserMode::Delete => "DELETE FILES",
             },
             2,
             FOCUSED,
@@ -157,12 +164,11 @@ impl Browser {
                 surface.text(
                     x + 112,
                     top + 9,
-                    if self.renaming {
-                        "RENAME FILE"
-                    } else if file.len() as usize > CAPACITY {
-                        "TOO LARGE"
-                    } else {
-                        "OPEN NOTE"
+                    match self.mode {
+                        BrowserMode::Rename => "RENAME FILE",
+                        BrowserMode::Delete => "DELETE FILE",
+                        BrowserMode::Open if file.len() as usize > CAPACITY => "TOO LARGE",
+                        BrowserMode::Open => "OPEN NOTE",
                     },
                     1,
                     FOCUSED,
@@ -187,6 +193,7 @@ impl Browser {
 enum NameIntent {
     Create,
     Rename(File),
+    Delete(File),
 }
 pub(super) struct NameDialog {
     baseline: Catalog,
@@ -203,7 +210,11 @@ impl NameDialog {
             intent,
             bytes: [0; MAX_NAME],
             len: 0,
-            status: "TYPE A NAME",
+            status: if matches!(intent, NameIntent::Delete(_)) {
+                "TYPE DELETE"
+            } else {
+                "TYPE A NAME"
+            },
         }
     }
     fn text(&self) -> &str {
@@ -213,7 +224,7 @@ impl NameDialog {
         if self.len < MAX_NAME && (ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b' ') {
             self.bytes[self.len] = ch;
             self.len += 1;
-            self.status = "ENTER TO CONFIRM";
+            self.status = self.confirmation_status();
         } else if self.len == MAX_NAME {
             self.status = "NAME FULL";
         }
@@ -223,7 +234,14 @@ impl NameDialog {
             self.len -= 1;
             self.bytes[self.len] = 0;
         }
-        self.status = "ENTER TO CONFIRM";
+        self.status = self.confirmation_status();
+    }
+    fn confirmation_status(&self) -> &'static str {
+        if matches!(self.intent, NameIntent::Delete(_)) && self.text() != "DELETE" {
+            "TYPE DELETE"
+        } else {
+            "ENTER TO CONFIRM"
+        }
     }
     pub(super) fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
         let (x, y, w) = Browser::frame(width, height);
@@ -232,9 +250,10 @@ impl NameDialog {
         let title = match self.intent {
             NameIntent::Create => "NEW NOTE",
             NameIntent::Rename(_) => "RENAME FILE",
+            NameIntent::Delete(_) => "DELETE FILE",
         };
         surface.text(x + 8, y + 8, title, 2, FOCUSED);
-        if let NameIntent::Rename(file) = self.intent {
+        if let NameIntent::Rename(file) | NameIntent::Delete(file) = self.intent {
             let (bytes, len) = display_name(file.name());
             surface.text(
                 x + 8,
@@ -255,6 +274,9 @@ impl NameDialog {
         }
         surface.text(x + 8, y + 61, self.text(), 1, TEXT);
         surface.text(x + 8, y + 78, self.status, 1, FOCUSED);
+        if matches!(self.intent, NameIntent::Delete(_)) {
+            surface.text(x + 8, y + 94, "REMOVE FILE  NO UNDO", 1, TEXT);
+        }
         surface.text(x + 8, y + 107, "ENTER CONFIRM  ESC CANCEL", 1, TEXT);
     }
 
@@ -263,7 +285,11 @@ impl NameDialog {
         service: &mut Service<'_, B>,
     ) -> Result<NameOutcome, &'static str> {
         let name = self.text();
-        if name.is_empty() || name.starts_with(' ') || name.ends_with(' ') {
+        if matches!(self.intent, NameIntent::Delete(_)) {
+            if name != "DELETE" {
+                return Err("TYPE DELETE");
+            }
+        } else if name.is_empty() || name.starts_with(' ') || name.ends_with(' ') {
             return Err("NAME REQUIRED");
         }
         let current = service.inventory().map_err(storage_status)?;
@@ -287,6 +313,12 @@ impl NameDialog {
                 }
                 file.id()
             }
+            NameIntent::Delete(file) => {
+                if current.find(file.id()).copied() != Some(file) {
+                    return Err("STORAGE CHANGED");
+                }
+                file.id()
+            }
         };
         // Only the selected identity gets transient metadata authority.
         // READ|MANAGE cannot replace bytes, and the native Notes app
@@ -294,6 +326,21 @@ impl NameDialog {
         let grant = service
             .grant(id, Rights::READ | Rights::MANAGE)
             .map_err(storage_status)?;
+        if matches!(self.intent, NameIntent::Delete(_)) {
+            let result = service
+                .inspect(grant)
+                .and_then(|snapshot| service.remove(grant, snapshot));
+            // Successful removal retires this grant in the service.
+            // A failed/uncertain publication must retire it here, even
+            // if the service now refuses all storage operations.
+            if let Err(error) = result {
+                if service.revoke(grant).is_err() {
+                    crate::halt_forever();
+                }
+                return Err(storage_status(error));
+            }
+            return Ok(NameOutcome::Deleted);
+        }
         let result = (|| {
             let snapshot = service.inspect(grant).map_err(storage_status)?;
             let renamed = service
@@ -315,6 +362,7 @@ impl NameDialog {
 enum NameOutcome {
     Created(u32),
     Renamed,
+    Deleted,
     Unchanged,
 }
 
@@ -576,6 +624,11 @@ impl Controller {
                             "FILE RENAMED",
                             "SORVETH CATALOG SPACE: file renamed",
                         ),
+                        Ok(NameOutcome::Deleted) => Self::status(
+                            scene,
+                            "FILE DELETED",
+                            "SORVETH CATALOG SPACE: file deleted",
+                        ),
                         Ok(NameOutcome::Unchanged) => Self::status(
                             scene,
                             "NO CHANGES",
@@ -604,12 +657,22 @@ impl Controller {
                         return true;
                     };
                     let browser = scene.catalog.browser.take().unwrap();
-                    if browser.renaming {
-                        scene.catalog.name_dialog =
-                            Some(NameDialog::new(browser.baseline, NameIntent::Rename(file)));
-                        crate::serial::write_line("SORVETH CATALOG SPACE: rename dialog opened");
-                    } else {
-                        self.open(scene, service, file);
+                    match browser.mode {
+                        BrowserMode::Open => self.open(scene, service, file),
+                        BrowserMode::Rename => {
+                            scene.catalog.name_dialog =
+                                Some(NameDialog::new(browser.baseline, NameIntent::Rename(file)));
+                            crate::serial::write_line(
+                                "SORVETH CATALOG SPACE: rename dialog opened",
+                            );
+                        }
+                        BrowserMode::Delete => {
+                            scene.catalog.name_dialog =
+                                Some(NameDialog::new(browser.baseline, NameIntent::Delete(file)));
+                            crate::serial::write_line(
+                                "SORVETH CATALOG SPACE: delete dialog opened",
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -617,7 +680,9 @@ impl Controller {
             return true;
         }
         match action {
-            Action::BrowseNew | Action::NoteRename | Action::BrowseNotes if scene.active == 0 => {
+            Action::BrowseNew | Action::NoteRename | Action::BrowseNotes | Action::DeleteFile
+                if scene.active == 0 =>
+            {
                 if self.note.is_some() {
                     scene.focus[0] = 0;
                     Self::status(
@@ -643,13 +708,21 @@ impl Controller {
                             );
                         }
                         Action::NoteRename => {
-                            scene.catalog.browser = Some(Browser::new(catalog, true));
+                            scene.catalog.browser =
+                                Some(Browser::new(catalog, BrowserMode::Rename));
                             crate::serial::write_line(
                                 "SORVETH CATALOG SPACE: rename browser opened",
                             );
                         }
+                        Action::DeleteFile => {
+                            scene.catalog.browser =
+                                Some(Browser::new(catalog, BrowserMode::Delete));
+                            crate::serial::write_line(
+                                "SORVETH CATALOG SPACE: delete browser opened",
+                            );
+                        }
                         _ => {
-                            scene.catalog.browser = Some(Browser::new(catalog, false));
+                            scene.catalog.browser = Some(Browser::new(catalog, BrowserMode::Open));
                             crate::serial::write_line("SORVETH CATALOG SPACE: browser opened");
                         }
                     }
@@ -667,7 +740,8 @@ impl Controller {
             | Action::OpenNote(_)
             | Action::CreateNote(_)
             | Action::NoteRename
-            | Action::RenameConfirm => {}
+            | Action::RenameConfirm
+            | Action::DeleteFile => {}
             Action::NoteChar(_) | Action::NoteBackspace if scene.note_focused() => {
                 let note = self.note.as_mut().unwrap();
                 let event = match action {
@@ -744,7 +818,10 @@ mod tests {
         let mut slots = [[0; sorveth_note::SLOT_SIZE]; 2];
         let p = sorveth_note::catalog::format(g, &slots).unwrap();
         slots[p.index] = p.metadata;
-        let mut browser = Browser::new(sorveth_note::catalog::open(g, &slots).unwrap(), false);
+        let mut browser = Browser::new(
+            sorveth_note::catalog::open(g, &slots).unwrap(),
+            BrowserMode::Open,
+        );
         let (x, y, _) = Browser::frame(800, 600);
         let p = |b: &mut Browser, row, down, previous| {
             b.pointer(x + 5, y + 25 + row * ROW_HEIGHT, 800, 600, down, previous)
@@ -772,7 +849,7 @@ mod tests {
             let p = catalog::put(g, &slots, None, name, b"NOTE").unwrap();
             slots[p.index] = p.metadata;
         }
-        let before = Browser::new(catalog::open(g, &slots).unwrap(), false);
+        let before = Browser::new(catalog::open(g, &slots).unwrap(), BrowserMode::Open);
         let old = before.selected(0).unwrap();
         assert_eq!(old.id(), 1);
         let p = catalog::remove(g, &slots, 1).unwrap();
@@ -781,7 +858,7 @@ mod tests {
         slots[p.index] = p.metadata;
         let now = catalog::open(g, &slots).unwrap();
         assert!(now.find(old.id()).is_none());
-        let after = Browser::new(now, false);
+        let after = Browser::new(now, BrowserMode::Open);
         assert_eq!(after.selected(0).unwrap().id(), 3);
         assert_eq!(after.selected(1).unwrap().id(), 2);
         assert_eq!(before.selected(0), Some(old));
@@ -896,6 +973,81 @@ mod tests {
         drop(service);
         assert_eq!(disk.writes, 11); // format, first file (data+metadata), two metadata ops, six empty files
     }
+    #[test]
+    fn trusted_delete_needs_exact_confirmation_and_current_identity() {
+        use sorveth_note::catalog_io::Volume;
+        let mut disk = TestDisk {
+            blocks: [[0; sorveth_note::SLOT_SIZE]; 32],
+            writes: 0,
+        };
+        let mut volume = Volume::new(&mut disk);
+        volume.format_blank().unwrap();
+        let mut service = Service::new(volume).unwrap();
+        assert_eq!(service.provision("ALPHA", b"ORIGINAL"), Ok(1));
+        assert_eq!(service.provision("BETA", b"UNCHANGED"), Ok(2));
+        let base = service.inventory().unwrap();
+        let target = *base.find(1).unwrap();
+        for word in [b"".as_slice(), b"DEL", b"DELETE ", b" DELETE", b"DELETE2"] {
+            assert_eq!(
+                named(base, NameIntent::Delete(target), word).commit(&mut service),
+                Err("TYPE DELETE")
+            );
+        }
+        assert_eq!(service.inventory().unwrap(), base);
+        assert_eq!(service.provision("EXTRA", &[]), Ok(3));
+        assert_eq!(
+            named(base, NameIntent::Delete(target), b"DELETE").commit(&mut service),
+            Err("STORAGE CHANGED")
+        );
+        let newer = service.inventory().unwrap();
+        let content = service.grant(1, Rights::READ | Rights::WRITE).unwrap();
+        let snapshot = service.inspect(content).unwrap();
+        assert_eq!(
+            service.remove(content, snapshot),
+            Err(ServiceError::Authority)
+        );
+        service.revoke(content).unwrap();
+        // Give another observer read authority. Removing one exact File
+        // invalidates that old witness, not any other identity.
+        let observer = service.grant(1, Rights::READ).unwrap();
+        assert_eq!(
+            named(newer, NameIntent::Delete(target), b"DELETE").commit(&mut service),
+            Ok(NameOutcome::Deleted)
+        );
+        let after = service.inventory().unwrap();
+        assert!(after.find(1).is_none());
+        assert_eq!(after.find(2), newer.find(2));
+        assert_eq!(after.find(3), newer.find(3));
+        assert_eq!(service.inspect(observer), Err(ServiceError::Missing));
+        // Same name may be reused but an old ID cannot refer to the new file.
+        assert_eq!(service.provision("ALPHA", &[]), Ok(4));
+        assert_eq!(service.inspect(observer), Err(ServiceError::Missing));
+        let fresh = service.inventory().unwrap();
+        for _ in 0..40 {
+            assert_eq!(
+                named(fresh, NameIntent::Delete(target), b"DELETE").commit(&mut service),
+                Err("STORAGE CHANGED")
+            );
+        }
+        service.revoke(observer).unwrap();
+        let mut all = [None; 16];
+        for slot in &mut all {
+            *slot = Some(service.grant(2, Rights::READ).unwrap());
+        }
+        for grant in all.into_iter().flatten() {
+            service.revoke(grant).unwrap();
+        }
+        // The user did not overwrite the other note's bytes.
+        let b = service.grant(2, Rights::READ).unwrap();
+        let mut bytes = [0; 9];
+        let snapshot = service.inspect(b).unwrap();
+        service.read(b, snapshot, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"UNCHANGED");
+        service.revoke(b).unwrap();
+        drop(service);
+        assert_eq!(disk.writes, 8); // format, two data+metadata, create, remove, new name
+    }
+
     #[test]
     fn modal_input_bound_and_pointer_cannot_forward_workspace_actions() {
         use sorveth_note::catalog_io::Volume;
