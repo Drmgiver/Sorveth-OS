@@ -38,7 +38,7 @@ cleanup() {
     wait "$QEMU_PID" 2>/dev/null || true
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
-    for mode in first restart wrong nonblank foreign management-first management-restart deletion-first deletion-restart; do
+    for mode in first restart wrong nonblank foreign management-first management-restart deletion-first deletion-restart copy-first copy-restart; do
       [[ -d "$TMP/$mode" ]] || continue
       dest="$SORVETH_QEMU_ARTIFACT_DIR/catalog-space/$mode"
       mkdir -p "$dest"
@@ -56,6 +56,7 @@ EFI="$PWD/target/x86_64-unknown-uefi/release/sorveth-boot.efi"
 truncate -s 2M "$TMP/data.img"
 truncate -s 2M "$TMP/management.img"
 truncate -s 2M "$TMP/deletion.img"
+truncate -s 2M "$TMP/copy.img"
 truncate -s 2M "$TMP/wrong.img"
 truncate -s 2M "$TMP/nonblank.img"
 truncate -s 2M "$TMP/foreign.img"
@@ -185,3 +186,36 @@ sha256sum "$TMP/deletion.img" > "$TMP/deletion.sha"
 boot deletion-restart "$TMP/deletion.img" SVSPACE-CATALOG-ONLY 0
 sha256sum -c "$TMP/deletion.sha"
 echo 'Native explicit deletion and independent cold boot verified'
+
+# Copy both a small note and a multi-sector binary (not openable by Notes).
+# Verify separate extents, source invariance, edit of the copy only, and
+# every byte of both catalog generations and otherwise unused storage.
+boot copy-first "$TMP/copy.img" SVSPACE-CATALOG-ONLY 0
+python3 - "$TMP/copy.img" <<'PYCOPY'
+import pathlib,struct,sys,zlib
+disk=pathlib.Path(sys.argv[1]).read_bytes()
+expected=bytearray(2*1024*1024)
+base=[(1,2,b"ALPHA",b"Alpha"),(2,3,b"BETA",b"Beta"),(3,4,b"\x99"*513,b"Archive"),(4,7,b"ALPHAX",b"BACKUP")]
+def meta(gen,files,next_id):
+    s=bytearray(512);s[:8]=b"SVCAT1\r\n"
+    struct.pack_into("<H",s,8,1);s[12:28]=b"SORVETH-SPACE-01"
+    struct.pack_into("<IQI",s,28,4096,gen,next_id)
+    for i,(identity,lba,payload,name) in enumerate(files):
+        off=48+56*i
+        struct.pack_into("<IIII",s,off,identity,lba,len(payload),zlib.crc32(payload))
+        s[off+16:off+16+len(name)]=name
+    struct.pack_into("<I",s,44,zlib.crc32(s))
+    return s
+files=base+[(5,8,b"\x99"*513,b"ARCHIVE2")]
+expected[:512]=meta(7,files,6)
+expected[512:1024]=meta(6,base,5)
+for _,lba,body,_ in files:
+    expected[lba*512:lba*512+len(body)]=body
+expected[6*512:6*512+5]=b"ALPHA"
+assert disk==expected,"copy must preserve independent original extents and exact new catalog"
+print("Exact copies, independent edited note, binary payload, old snapshots and all padding verified")
+PYCOPY
+sha256sum "$TMP/copy.img" > "$TMP/copy.sha"
+boot copy-restart "$TMP/copy.img" SVSPACE-CATALOG-ONLY 0
+sha256sum -c "$TMP/copy.sha"
+echo 'Native file copy, independent edit, binary preservation and cold boot verified'

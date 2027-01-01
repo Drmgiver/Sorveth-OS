@@ -86,6 +86,9 @@ impl File {
         // Fields are private and all constructors and decoders validate UTF-8.
         core::str::from_utf8(&self.name[..end]).unwrap()
     }
+    pub(crate) fn checksum(self) -> u32 {
+        self.crc
+    }
     pub fn verify(self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() == self.len as usize && crc(bytes) == self.crc {
             Ok(())
@@ -124,15 +127,18 @@ pub struct Plan {
     pub metadata: Slot,
 }
 
-fn crc(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
+pub(crate) fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
             crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
         }
     }
-    !crc
+    crc
+}
+
+fn crc(bytes: &[u8]) -> u32 {
+    !crc_update(!0, bytes)
 }
 
 fn metadata_crc(slot: &Slot) -> u32 {
@@ -348,12 +354,37 @@ pub fn put(
     name: &str,
     bytes: &[u8],
 ) -> Result<Plan, Error> {
+    let len = u32::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
+    put_descriptor(g, slots, id, name, len, crc(bytes))
+}
+
+// Only the executor can duplicate an extant file descriptor. Its data is
+// verified independently before this new catalog is actually published.
+pub(crate) fn duplicate(
+    g: Geometry,
+    slots: &[Slot; 2],
+    source: File,
+    name: &str,
+) -> Result<Plan, Error> {
+    if open(g, slots)?.find(source.id()) != Some(&source) {
+        return Err(Error::NotFound);
+    }
+    put_descriptor(g, slots, None, name, source.len(), source.checksum())
+}
+
+fn put_descriptor(
+    g: Geometry,
+    slots: &[Slot; 2],
+    id: Option<u32>,
+    name: &str,
+    len: u32,
+    checksum: u32,
+) -> Result<Plan, Error> {
     let (index, mut c, previous) = current(g, slots)?;
     let name = name_bytes(name)?;
     if c.files().any(|f| f.name == name && Some(f.id) != id) {
         return Err(Error::DuplicateName);
     }
-    let len = u32::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
     let (entry, id) = match id {
         Some(id) if id != 0 => (
             c.files
@@ -374,7 +405,7 @@ pub fn put(
         id,
         start: 0,
         len,
-        crc: crc(bytes),
+        crc: checksum,
         name,
     };
     f.start = allocate(g, c, previous, f.sectors())?;

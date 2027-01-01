@@ -260,6 +260,96 @@ def deletion(mode,key,capture,output,cmd):
     cmd("quit")
 
 
+def copy_browser(frame,title,files):
+    w,h,_=frame
+    x,y=w//4+26,h//4
+    glyphs(frame,title,x+8,y+8,2,MINT)
+    for row in range(8):
+        top=y+26+22*row
+        glyphs(frame,str(row+1),x+8,top,1,MINT)
+        if row>=len(files):
+            glyphs(frame,"EMPTY",x+20,top,1,TEXT)
+            continue
+        name,identity=files[row]
+        glyphs(frame,name,x+20,top,1,TEXT)
+        glyphs(frame,"ID",x+20,top+9,1,MINT)
+        glyphs(frame,str(identity),x+38,top+9,1,TEXT)
+        hint="COPY FILE" if title=="COPY FILES" else ("TOO LARGE" if identity in (3,5) else "OPEN NOTE")
+        glyphs(frame,hint,x+112,top+9,1,MINT)
+
+
+def copying(mode,key,capture,output,cmd):
+    original=[("Alpha",1),("Beta",2),("Archive",3)]
+    def browser(name,title,files):
+        capture(name,lambda f: copy_browser(f,title,files))
+    def dialog(name,typed,status,chosen):
+        capture(name,lambda f: check_name_dialog(f,"COPY FILE",typed,status,chosen))
+    def letters(word):
+        for ch in word.lower():
+            key(ch,"name edited")
+    if mode=="copy-first":
+        key("f7","browser opened")
+        key("1","native note opened")
+        key("x","native edit")
+        key("f12","browse refused active note")
+        capture("copy-active-refused",lambda f: check_note(f,"Alpha","ALPHAX","CLOSE NOTE FIRST"))
+        key("f3","reloaded")
+        key("esc","note closed")
+        key("f12","copy browser opened")
+        browser("copy-choose","COPY FILES",original)
+        key("8","empty row refused")
+        key("1","copy dialog opened")
+        dialog("copy-empty","","TYPE A NAME",("Alpha",1))
+        key("ret","name refused")
+        dialog("copy-blank-refused","","NAME REQUIRED",("Alpha",1))
+        letters("CANCEL")
+        dialog("copy-cancel","CANCEL","ENTER TO CONFIRM",("Alpha",1))
+        key("esc","name cancelled")
+        key("f12","copy browser opened")
+        browser("copy-original","COPY FILES",original)
+        key("1","copy dialog opened")
+        letters("BACKUP")
+        dialog("copy-confirm","BACKUP","ENTER TO CONFIRM",("Alpha",1))
+        key("ret","file copied")
+        key("f12","copy browser opened")
+        browser("copy-backup-listed","COPY FILES",original+[("BACKUP",4)])
+        key("2","copy dialog opened")
+        letters("BACKUP")
+        key("ret","name refused")
+        dialog("copy-duplicate-refused","BACKUP","NAME EXISTS",("Beta",2))
+        key("esc","name cancelled")
+        key("f7","browser opened")
+        browser("copied-files","SAVED FILES",original+[("BACKUP",4)])
+        key("4","native note opened")
+        capture("copied-note",lambda f: check_note(f,"BACKUP","ALPHA","LOADED FROM DISK"))
+        key("x","native edit")
+        key("f2","saved")
+        capture("copy-independently-saved",lambda f: check_note(f,"BACKUP","ALPHAX","SAVED TO DISK"))
+        key("esc","note closed")
+        key("f12","copy browser opened")
+        key("3","copy dialog opened")
+        letters("ARCHIVE2")
+        dialog("copy-binary-confirm","ARCHIVE2","ENTER TO CONFIRM",("Archive",3))
+        key("ret","file copied")
+    files=original+[("BACKUP",4),("ARCHIVE2",5)]
+    key("f7","browser opened")
+    browser("all-copy-identities","SAVED FILES",files)
+    key("1","native note opened")
+    capture("original-unchanged",lambda f: check_note(f,"Alpha","ALPHA","LOADED FROM DISK"))
+    key("esc","note closed")
+    key("f7","browser opened")
+    key("4","native note opened")
+    capture("copy-persistent",lambda f: check_note(f,"BACKUP","ALPHAX","LOADED FROM DISK"))
+    key("esc","note closed")
+    data=output()
+    expected=4 if mode=="copy-first" else 2
+    for mark in ("SORVETH NOTE SESSION: created","SORVETH NOTE SESSION: retired",MARK+"native root reclaimed"):
+        assert data.count(mark)==expected,(mark,data.count(mark))
+    assert data.count(MARK+"file copied")==2*int(mode=="copy-first")
+    assert data.count("SORVETH NOTE SERVICE: save authorized")==int(mode=="copy-first")
+    cmd("quit")
+
+
 def main(folder, mode):
     log = folder/"serial.log"
     sock = folder/"qmp.sock"
@@ -305,6 +395,9 @@ def main(folder, mode):
                 return
             if mode.startswith("deletion-"):
                 deletion(mode,key,capture,output,cmd)
+                return
+            if mode.startswith("copy-"):
+                copying(mode,key,capture,output,cmd)
                 return
             key("f7", "browser opened")
             w,h,_ = capture("catalog-browser", check_browser)

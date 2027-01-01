@@ -44,6 +44,8 @@ enum Action {
     BrowseNew,
     #[cfg(feature = "qemu-catalog-space")]
     DeleteFile,
+    #[cfg(feature = "qemu-catalog-space")]
+    CopyFile,
     #[cfg(feature = "qemu-note-editor")]
     CreateNote(DocumentId),
 }
@@ -339,7 +341,7 @@ impl Scene {
             Action::CloseFocused => self.close_focused(),
             Action::AdvanceBoard | Action::OpenBoard => {}
             #[cfg(feature = "qemu-catalog-space")]
-            Action::DeleteFile => {}
+            Action::DeleteFile | Action::CopyFile => {}
             #[cfg(feature = "qemu-note-editor")]
             Action::OpenNote(_)
             | Action::NoteChar(_)
@@ -496,6 +498,7 @@ impl Scene {
                 surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
                 surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
             } else if self.catalog.note.is_none() {
+                surface.text(16, height - 190, "F12 COPY FILE", 1, FOCUSED);
                 surface.text(16, height - 174, "F11 DELETE FILE", 1, FOCUSED);
                 surface.text(16, height - 158, "F8 NEW NOTE", 1, FOCUSED);
                 surface.text(16, height - 126, "F6 RENAME FILE", 1, FOCUSED);
@@ -768,6 +771,10 @@ impl Keyboard {
         #[cfg(feature = "qemu-catalog-space")]
         if byte == if self.translated { 0x57 } else { 0x78 } {
             return Some(Action::DeleteFile);
+        }
+        #[cfg(feature = "qemu-catalog-space")]
+        if byte == if self.translated { 0x58 } else { 0x07 } {
+            return Some(Action::CopyFile);
         }
         #[cfg(feature = "qemu-catalog-space")]
         if self.browsing {
@@ -1617,6 +1624,14 @@ mod tests {
             } else {
                 assert_eq!(keyboard.feed(0xf0), None);
                 assert_eq!(keyboard.feed(f11), None);
+            }
+            let f12 = if translated { 0x58 } else { 0x07 };
+            assert_eq!(keyboard.feed(f12), Some(Action::CopyFile));
+            if translated {
+                assert_eq!(keyboard.feed(f12 | 0x80), None);
+            } else {
+                assert_eq!(keyboard.feed(0xf0), None);
+                assert_eq!(keyboard.feed(f12), None);
             }
             keyboard.browsing = true;
             assert_eq!(

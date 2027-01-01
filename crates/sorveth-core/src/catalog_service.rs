@@ -268,6 +268,33 @@ impl<'a, B: BlockDevice> Service<'a, B> {
         self.published(handle, current.id(), catalog)
     }
 
+    /// Trusted copy-to-new-file with no destination grant and no bytes
+    /// entering an application mailbox. READ alone cannot provision files.
+    #[cfg(feature = "qemu-catalog-space")]
+    pub(crate) fn duplicate(
+        &mut self,
+        handle: Handle,
+        expected: Snapshot,
+        name: &str,
+    ) -> Result<u32, Error<B::Error>> {
+        let source = self.current(handle, expected, Rights::READ | Rights::MANAGE)?;
+        Self::bounded(source.len() as usize)?;
+        let baseline = self.observed.ok_or(Error::Missing)?;
+        let result = self.volume.duplicate(baseline, source.id(), name);
+        let catalog = self.mutation(result)?;
+        let new = catalog
+            .files()
+            .find(|file| file.name() == name)
+            .ok_or(Error::Missing)?;
+        if new.id() == source.id()
+            || new.len() != source.len()
+            || catalog.find(source.id()) != baseline.find(source.id())
+        {
+            crate::halt_forever();
+        }
+        Ok(new.id())
+    }
+
     pub(crate) fn rename(
         &mut self,
         handle: Handle,
@@ -555,6 +582,60 @@ mod tests {
         let recovered = service.inspect(next).unwrap();
         service.read(next, recovered, &mut output).unwrap();
         assert_eq!(output, [7; 600]);
+    }
+
+    #[cfg(feature = "qemu-catalog-space")]
+    #[test]
+    fn duplicate_requires_management_and_quarantines_uncertain_publish() {
+        let probe = IoProbe::default();
+        let mut disk = Disk::new(&probe);
+        setup(&mut disk);
+        let mut service = Service::new(Volume::new(&mut disk)).unwrap();
+        let read = service.grant(1, Rights::READ).unwrap();
+        let manager = service.grant(1, Rights::READ | Rights::MANAGE).unwrap();
+        let witness = service.inspect(manager).unwrap();
+        let read_witness = service.inspect(read).unwrap();
+        let io = (probe.reads.get(), probe.writes.get());
+        assert_eq!(
+            service.duplicate(read, read_witness, "Copy"),
+            Err(Error::Authority)
+        );
+        assert_eq!(
+            service.duplicate(manager, read_witness, "Copy"),
+            Err(Error::Authority)
+        );
+        assert_eq!((probe.reads.get(), probe.writes.get()), io);
+        probe.fail_publish.set(true);
+        assert_eq!(
+            service.duplicate(manager, witness, "Copy"),
+            Err(Error::Storage(catalog_io::Error::Uncertain))
+        );
+        probe.fail_publish.set(false);
+        let io = (probe.reads.get(), probe.writes.get());
+        assert_eq!(
+            service.duplicate(manager, witness, "Retry"),
+            Err(Error::RecoveryRequired)
+        );
+        assert_eq!(service.inventory(), Err(Error::RecoveryRequired));
+        assert_eq!((probe.reads.get(), probe.writes.get()), io);
+        service.revoke(read).unwrap();
+        service.revoke(manager).unwrap();
+        drop(service);
+        let mut service = Service::new(Volume::new(&mut disk)).unwrap();
+        let catalog = service.inventory().unwrap();
+        assert_eq!(catalog.find(3).unwrap().name(), "Copy");
+        assert_ne!(
+            catalog.find(1).unwrap().start(),
+            catalog.find(3).unwrap().start()
+        );
+        for id in [1, 3] {
+            let handle = service.grant(id, Rights::READ).unwrap();
+            let witness = service.inspect(handle).unwrap();
+            let mut output = [0; 600];
+            service.read(handle, witness, &mut output).unwrap();
+            assert_eq!(output, [1; 600]);
+            service.revoke(handle).unwrap();
+        }
     }
 
     #[test]

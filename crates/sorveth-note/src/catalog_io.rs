@@ -2,7 +2,7 @@
 //! A privileged caller must prove the exact device's identity and exclusive
 //! ownership before implementing this trait. No app or raw disk capabilities.
 use crate::{
-    catalog::{self, Catalog, Geometry, Plan},
+    catalog::{self, Catalog, File, Geometry, Plan},
     Slot, SLOT_SIZE,
 };
 
@@ -85,6 +85,64 @@ impl<'a, B: BlockDevice> Volume<'a, B> {
         self.commit(old, plan, bytes)
     }
 
+    /// Copy a source descriptor from the exact observed catalog to a new
+    /// identity. A sector-sized read verifies padding and the whole source
+    /// checksum before any data is written. The readback pass compares all
+    /// copied sectors and rechecks their checksum before publication.
+    pub fn duplicate(
+        &mut self,
+        expected: Catalog,
+        id: u32,
+        name: &str,
+    ) -> Result<Catalog, Error<B::Error>> {
+        let old = self.slots()?;
+        if catalog::open(self.geometry, &old)? != expected {
+            return Err(Error::Changed);
+        }
+        let source = *expected.find(id).ok_or(catalog::Error::NotFound)?;
+        let plan = catalog::duplicate(self.geometry, &old, source, name)?;
+        self.verify_extent(source)?;
+        if let Some(target) = plan.data {
+            for i in 0..source.sectors() {
+                let sector = self.read(source.start() + i)?;
+                self.disk
+                    .write_sector(target.start() + i, &sector)
+                    .map_err(Error::Io)?;
+            }
+            self.disk.flush().map_err(Error::Io)?;
+            let mut checksum = !0;
+            for i in 0..source.sectors() {
+                let original = self.read(source.start() + i)?;
+                let copied = self.read(target.start() + i)?;
+                let len = (source.len() as usize - i as usize * SLOT_SIZE).min(SLOT_SIZE);
+                if copied != original || copied[len..].iter().any(|&b| b != 0) {
+                    return Err(Error::DataMismatch);
+                }
+                checksum = catalog::crc_update(checksum, &copied[..len]);
+            }
+            if !checksum != source.checksum() {
+                return Err(Error::Catalog(catalog::Error::BadData));
+            }
+        }
+        self.publish(old, plan)
+    }
+
+    fn verify_extent(&mut self, file: File) -> Result<(), Error<B::Error>> {
+        let mut checksum = !0;
+        for i in 0..file.sectors() {
+            let sector = self.read(file.start() + i)?;
+            let len = (file.len() as usize - i as usize * SLOT_SIZE).min(SLOT_SIZE);
+            if sector[len..].iter().any(|&b| b != 0) {
+                return Err(Error::DataMismatch);
+            }
+            checksum = catalog::crc_update(checksum, &sector[..len]);
+        }
+        if !checksum != file.checksum() {
+            return Err(Error::Catalog(catalog::Error::BadData));
+        }
+        Ok(())
+    }
+
     pub fn rename(&mut self, id: u32, name: &str) -> Result<Catalog, Error<B::Error>> {
         let old = self.slots()?;
         let plan = catalog::rename(self.geometry, &old, id, name)?;
@@ -128,6 +186,10 @@ impl<'a, B: BlockDevice> Volume<'a, B> {
         } else if !bytes.is_empty() {
             return Err(Error::DataMismatch);
         }
+        self.publish(old, plan)
+    }
+
+    fn publish(&mut self, old: [Slot; 2], plan: Plan) -> Result<Catalog, Error<B::Error>> {
         if self.slots()? != old {
             return Err(Error::Changed);
         }
@@ -311,6 +373,92 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn streaming_duplicate_preserves_source_and_verifies_every_boundary() {
+        let mut initial = Mock::new();
+        let data = [0x97; 1041];
+        let mut v = Volume::new(&mut initial);
+        v.format_blank().unwrap();
+        let before = v.put(None, "Source", &data).unwrap();
+        let mut complete = initial.clone();
+        complete.calls = 0;
+        complete.count = 0;
+        let after = Volume::new(&mut complete)
+            .duplicate(before, 1, "Copy")
+            .unwrap();
+        assert_eq!(after.find(1), before.find(1));
+        assert_eq!(after.find(2).unwrap().start(), 5);
+        assert_eq!(&complete.writes[..complete.count], &[5, 6, 7, 0]);
+        let calls = complete.calls;
+        for i in 1..=calls {
+            let mut d = initial.clone();
+            d.calls = 0;
+            d.count = 0;
+            d.fail = Some(i);
+            let result = Volume::new(&mut d).duplicate(before, 1, "Copy");
+            assert!(result.is_err(), "fault {i}");
+            d.fail = None;
+            let mut volume = Volume::new(&mut d);
+            let catalog = volume.catalog().unwrap();
+            let mut out = [0; 1041];
+            volume.read_file(1, &mut out).unwrap();
+            assert_eq!(out, data);
+            if catalog.generation() == after.generation() {
+                assert_eq!(result, Err(Error::Uncertain));
+                assert_eq!(catalog, after);
+                volume.read_file(2, &mut out).unwrap();
+                assert_eq!(out, data);
+            } else {
+                assert_eq!(catalog, before);
+            }
+        }
+        for (lba, offset) in [(2, 0), (4, 511)] {
+            let mut bad = initial.clone();
+            bad.count = 0;
+            bad.disk[lba][offset] ^= 1;
+            assert!(Volume::new(&mut bad).duplicate(before, 1, "Copy").is_err());
+            assert_eq!(bad.count, 0);
+        }
+        let mut bad = initial.clone();
+        bad.count = 0;
+        bad.corrupt = Some(5);
+        assert_eq!(
+            Volume::new(&mut bad).duplicate(before, 1, "Copy"),
+            Err(Error::DataMismatch)
+        );
+        assert_eq!(&bad.writes[..bad.count], &[5, 6, 7]);
+        bad.corrupt = None;
+        assert_eq!(Volume::new(&mut bad).catalog().unwrap(), before);
+
+        let mut v = Volume::new(&mut complete);
+        let mut out = [0; 1041];
+        v.read_file(2, &mut out).unwrap();
+        assert_eq!(out, data);
+        assert_eq!(v.duplicate(before, 1, "Stale"), Err(Error::Changed));
+        assert_eq!(
+            v.duplicate(after, 1, "Copy"),
+            Err(Error::Catalog(catalog::Error::DuplicateName))
+        );
+    }
+
+    #[test]
+    fn duplicate_empty_and_no_space_do_not_alias_or_overwrite() {
+        let mut disk = Mock::new();
+        let mut volume = Volume::new(&mut disk);
+        volume.format_blank().unwrap();
+        let before = volume.put(None, "Empty", &[]).unwrap();
+        let after = volume.duplicate(before, 1, "Empty copy").unwrap();
+        assert_eq!(after.find(1), before.find(1));
+        assert!(after.find(2).unwrap().is_empty());
+        volume.read_file(2, &mut []).unwrap();
+        let before = volume.put(None, "Large", &[0x72; 8 * SLOT_SIZE]).unwrap();
+        assert_eq!(
+            volume.duplicate(before, 3, "Copy large"),
+            Err(Error::Catalog(catalog::Error::NoSpace))
+        );
+        assert_eq!(volume.catalog().unwrap(), before);
+    }
+
     #[test]
     fn corrupt_readback_blocks_publication_and_corrupt_reads_are_scrubbed() {
         let mut d = Mock::new();

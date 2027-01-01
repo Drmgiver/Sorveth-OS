@@ -53,6 +53,7 @@ enum BrowserMode {
     Open,
     Rename,
     Delete,
+    Copy,
 }
 
 pub(super) struct Browser {
@@ -136,6 +137,7 @@ impl Browser {
                 BrowserMode::Open => "SAVED FILES",
                 BrowserMode::Rename => "RENAME FILES",
                 BrowserMode::Delete => "DELETE FILES",
+                BrowserMode::Copy => "COPY FILES",
             },
             2,
             FOCUSED,
@@ -167,6 +169,7 @@ impl Browser {
                     match self.mode {
                         BrowserMode::Rename => "RENAME FILE",
                         BrowserMode::Delete => "DELETE FILE",
+                        BrowserMode::Copy => "COPY FILE",
                         BrowserMode::Open if file.len() as usize > CAPACITY => "TOO LARGE",
                         BrowserMode::Open => "OPEN NOTE",
                     },
@@ -194,6 +197,7 @@ enum NameIntent {
     Create,
     Rename(File),
     Delete(File),
+    Copy(File),
 }
 pub(super) struct NameDialog {
     baseline: Catalog,
@@ -251,9 +255,12 @@ impl NameDialog {
             NameIntent::Create => "NEW NOTE",
             NameIntent::Rename(_) => "RENAME FILE",
             NameIntent::Delete(_) => "DELETE FILE",
+            NameIntent::Copy(_) => "COPY FILE",
         };
         surface.text(x + 8, y + 8, title, 2, FOCUSED);
-        if let NameIntent::Rename(file) | NameIntent::Delete(file) = self.intent {
+        if let NameIntent::Rename(file) | NameIntent::Delete(file) | NameIntent::Copy(file) =
+            self.intent
+        {
             let (bytes, len) = display_name(file.name());
             surface.text(
                 x + 8,
@@ -313,7 +320,7 @@ impl NameDialog {
                 }
                 file.id()
             }
-            NameIntent::Delete(file) => {
+            NameIntent::Delete(file) | NameIntent::Copy(file) => {
                 if current.find(file.id()).copied() != Some(file) {
                     return Err("STORAGE CHANGED");
                 }
@@ -341,6 +348,17 @@ impl NameDialog {
             }
             return Ok(NameOutcome::Deleted);
         }
+        if matches!(self.intent, NameIntent::Copy(_)) {
+            let result = service
+                .inspect(grant)
+                .and_then(|snapshot| service.duplicate(grant, snapshot, name))
+                .map(|_| NameOutcome::Copied)
+                .map_err(storage_status);
+            if service.revoke(grant).is_err() {
+                crate::halt_forever();
+            }
+            return result;
+        }
         let result = (|| {
             let snapshot = service.inspect(grant).map_err(storage_status)?;
             let renamed = service
@@ -363,12 +381,17 @@ enum NameOutcome {
     Created(u32),
     Renamed,
     Deleted,
+    Copied,
     Unchanged,
 }
 
 fn storage_status<E>(error: ServiceError<E>) -> &'static str {
     match error {
-        ServiceError::Stale => "STORAGE CHANGED",
+        ServiceError::Stale | ServiceError::Storage(catalog_io::Error::Changed) => {
+            "STORAGE CHANGED"
+        }
+        ServiceError::TooLarge => "FILE TOO LARGE",
+        ServiceError::Storage(catalog_io::Error::Catalog(CatalogError::NoSpace)) => "NO FREE SPACE",
         ServiceError::Storage(catalog_io::Error::Catalog(CatalogError::DuplicateName)) => {
             "NAME EXISTS"
         }
@@ -624,6 +647,9 @@ impl Controller {
                             "FILE RENAMED",
                             "SORVETH CATALOG SPACE: file renamed",
                         ),
+                        Ok(NameOutcome::Copied) => {
+                            Self::status(scene, "FILE COPIED", "SORVETH CATALOG SPACE: file copied")
+                        }
                         Ok(NameOutcome::Deleted) => Self::status(
                             scene,
                             "FILE DELETED",
@@ -666,6 +692,11 @@ impl Controller {
                                 "SORVETH CATALOG SPACE: rename dialog opened",
                             );
                         }
+                        BrowserMode::Copy => {
+                            scene.catalog.name_dialog =
+                                Some(NameDialog::new(browser.baseline, NameIntent::Copy(file)));
+                            crate::serial::write_line("SORVETH CATALOG SPACE: copy dialog opened");
+                        }
                         BrowserMode::Delete => {
                             scene.catalog.name_dialog =
                                 Some(NameDialog::new(browser.baseline, NameIntent::Delete(file)));
@@ -680,7 +711,11 @@ impl Controller {
             return true;
         }
         match action {
-            Action::BrowseNew | Action::NoteRename | Action::BrowseNotes | Action::DeleteFile
+            Action::BrowseNew
+            | Action::NoteRename
+            | Action::BrowseNotes
+            | Action::DeleteFile
+            | Action::CopyFile
                 if scene.active == 0 =>
             {
                 if self.note.is_some() {
@@ -714,6 +749,10 @@ impl Controller {
                                 "SORVETH CATALOG SPACE: rename browser opened",
                             );
                         }
+                        Action::CopyFile => {
+                            scene.catalog.browser = Some(Browser::new(catalog, BrowserMode::Copy));
+                            crate::serial::write_line("SORVETH CATALOG SPACE: copy browser opened");
+                        }
                         Action::DeleteFile => {
                             scene.catalog.browser =
                                 Some(Browser::new(catalog, BrowserMode::Delete));
@@ -741,7 +780,8 @@ impl Controller {
             | Action::CreateNote(_)
             | Action::NoteRename
             | Action::RenameConfirm
-            | Action::DeleteFile => {}
+            | Action::DeleteFile
+            | Action::CopyFile => {}
             Action::NoteChar(_) | Action::NoteBackspace if scene.note_focused() => {
                 let note = self.note.as_mut().unwrap();
                 let event = match action {
@@ -1046,6 +1086,79 @@ mod tests {
         service.revoke(b).unwrap();
         drop(service);
         assert_eq!(disk.writes, 8); // format, two data+metadata, create, remove, new name
+    }
+
+    #[test]
+    fn trusted_copy_requires_exact_identity_and_new_name_without_grant_leaks() {
+        use sorveth_note::catalog_io::Volume;
+        let mut disk = TestDisk {
+            blocks: [[0; sorveth_note::SLOT_SIZE]; 32],
+            writes: 0,
+        };
+        let mut volume = Volume::new(&mut disk);
+        volume.format_blank().unwrap();
+        let mut service = Service::new(volume).unwrap();
+        let bytes = [0x99; 513];
+        assert_eq!(service.provision("ARCHIVE", &bytes), Ok(1));
+        let base = service.inventory().unwrap();
+        let source = *base.find(1).unwrap();
+        let read = service.grant(1, Rights::READ).unwrap();
+        let snapshot = service.inspect(read).unwrap();
+        assert_eq!(
+            service.duplicate(read, snapshot, "COPY"),
+            Err(ServiceError::Authority)
+        );
+        service.revoke(read).unwrap();
+        for _ in 0..40 {
+            assert_eq!(
+                named(base, NameIntent::Copy(source), b"ARCHIVE").commit(&mut service),
+                Err("NAME EXISTS")
+            );
+            assert_eq!(
+                named(base, NameIntent::Copy(source), b"").commit(&mut service),
+                Err("NAME REQUIRED")
+            );
+        }
+        assert_eq!(service.inventory().unwrap(), base);
+        assert_eq!(
+            named(base, NameIntent::Copy(source), b"COPY").commit(&mut service),
+            Ok(NameOutcome::Copied)
+        );
+        let after = service.inventory().unwrap();
+        assert_eq!(after.find(1), base.find(1));
+        assert_ne!(after.find(2).unwrap().start(), source.start());
+        assert_eq!(
+            named(base, NameIntent::Copy(source), b"STALE").commit(&mut service),
+            Err("STORAGE CHANGED")
+        );
+        let copy = service.grant(2, Rights::READ | Rights::WRITE).unwrap();
+        let mut output = [0; 513];
+        let witness = service.inspect(copy).unwrap();
+        service.read(copy, witness, &mut output).unwrap();
+        assert_eq!(output, bytes);
+        service.replace(copy, witness, b"NEW").unwrap();
+        service.revoke(copy).unwrap();
+        let read = service.grant(1, Rights::READ).unwrap();
+        let witness = service.inspect(read).unwrap();
+        service.read(read, witness, &mut output).unwrap();
+        assert_eq!(output, bytes);
+        service.revoke(read).unwrap();
+        for n in ["A", "B", "C", "D", "E", "F"] {
+            service.provision(n, &[]).unwrap();
+        }
+        let full = service.inventory().unwrap();
+        assert_eq!(
+            named(full, NameIntent::Copy(source), b"OVERFLOW").commit(&mut service),
+            Err("CATALOG FULL")
+        );
+        assert_eq!(service.inventory().unwrap(), full);
+        let mut grants = [None; 16];
+        for grant in &mut grants {
+            *grant = Some(service.grant(1, Rights::READ).unwrap());
+        }
+        for grant in grants.into_iter().flatten() {
+            service.revoke(grant).unwrap();
+        }
     }
 
     #[test]
