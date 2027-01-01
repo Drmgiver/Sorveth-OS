@@ -111,6 +111,10 @@ unsafe fn wait(stage: &str, data: bool) -> Result<(), Failure> {
 }
 
 fn identify_ok(words: &[u16; 256]) -> bool {
+    identify_serial(words, SERIAL)
+}
+
+fn identify_serial(words: &[u16; 256], expected: &[u8; 20]) -> bool {
     let mut serial = [0; 20];
     for (pair, word) in serial.chunks_exact_mut(2).zip(&words[10..20]) {
         pair.copy_from_slice(&word.to_be_bytes());
@@ -119,7 +123,7 @@ fn identify_ok(words: &[u16; 256]) -> bool {
     // Only a 2 MiB fixture with the assigned serial and LBA/flush support.
     // Reject explicitly advertised non-512-byte logical sectors.
     let long_sector = words[106] & 0xc000 == 0x4000 && words[106] & 0x1000 != 0;
-    &serial == SERIAL
+    &serial == expected
         && capacity == 4096
         && words[49] & (1 << 9) != 0
         && words[83] & (1 << 12) != 0
@@ -145,6 +149,10 @@ struct Disk;
 
 impl Disk {
     unsafe fn bind() -> Result<Self, Failure> {
+        Self::bind_serial(SERIAL)
+    }
+
+    unsafe fn bind_serial(expected: &[u8; 20]) -> Result<Self, Failure> {
         // The harness explicitly uses machine pc, with PIIX3 IDE at 00:01.1.
         // Refuse native-mode controllers, disabled I/O and other hardware.
         if pci(0) != 0x7010_8086 || pci(4) & 1 == 0 || pci(8) & 0xffff_0400 != 0x0101_0000 {
@@ -166,27 +174,33 @@ impl Disk {
         }
         delay();
         wait("identify completion", false)?;
-        if !identify_ok(&words) {
+        if !identify_serial(&words, expected) {
             return Err(Failure::WrongDevice);
         }
         Ok(Self)
     }
 
-    unsafe fn select(&self, sector: FixtureSector) -> Result<(), Failure> {
-        let slot = sector.index().ok_or(Failure::Unsupported)?;
+    unsafe fn select_lba(&self, slot: u32) -> Result<(), Failure> {
+        if slot >= 4096 {
+            return Err(Failure::Unsupported);
+        }
         wait("sector preselect", false)?;
         out8(BASE + 6, 0xe0);
         delay();
         wait("sector selected", false)?;
         out8(BASE + 2, 1);
         out8(BASE + 3, slot as u8);
-        out8(BASE + 4, 0);
+        out8(BASE + 4, (slot >> 8) as u8);
         out8(BASE + 5, 0);
         Ok(())
     }
 
     unsafe fn read(&self, slot: FixtureSector) -> Result<Slot, Failure> {
-        self.select(slot)?;
+        self.read_lba(slot.index().ok_or(Failure::Unsupported)? as u32)
+    }
+
+    unsafe fn read_lba(&self, slot: u32) -> Result<Slot, Failure> {
+        self.select_lba(slot)?;
         out8(BASE + 7, 0x20);
         delay();
         wait("read data", true)?;
@@ -231,7 +245,17 @@ impl Disk {
     }
 
     unsafe fn write_sector(&self, sector: FixtureSector, bytes: &Slot) -> Result<(), Failure> {
-        self.select(sector)?;
+        let slot = sector.index().ok_or(Failure::Unsupported)? as u32;
+        self.write_lba(slot, bytes)?;
+        self.flush()?;
+        if &self.read_lba(slot)? != bytes {
+            return Err(Failure::Record);
+        }
+        Ok(())
+    }
+
+    unsafe fn write_lba(&self, slot: u32, bytes: &Slot) -> Result<(), Failure> {
+        self.select_lba(slot)?;
         out8(BASE + 7, 0x30);
         delay();
         wait("write data", true)?;
@@ -239,14 +263,13 @@ impl Disk {
             out16(BASE, u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         delay();
-        wait("write completion", false)?;
+        wait("write completion", false)
+    }
+
+    unsafe fn flush(&self) -> Result<(), Failure> {
         out8(BASE + 7, 0xe7); // flush before any success marker
         delay();
-        wait("flush completion", false)?;
-        if &self.read(sector)? != bytes {
-            return Err(Failure::Record);
-        }
-        Ok(())
+        wait("flush completion", false)
     }
 }
 
@@ -626,6 +649,17 @@ mod tests {
         words[60] = 4096;
         words[83] = 1 << 12;
         assert!(identify_ok(&words));
+        let catalog_serial = b"SVCAT-VM-DATA-ONLY  ";
+        assert!(!identify_serial(&words, catalog_serial));
+        let mut catalog = words;
+        for (word, bytes) in catalog[10..20]
+            .iter_mut()
+            .zip(catalog_serial.chunks_exact(2))
+        {
+            *word = u16::from_be_bytes([bytes[0], bytes[1]]);
+        }
+        assert!(!identify_ok(&catalog));
+        assert!(identify_serial(&catalog, catalog_serial));
         for (index, value) in [
             (10, 0),
             (49, 0),
@@ -637,6 +671,108 @@ mod tests {
             let mut other = words;
             other[index] = value;
             assert!(!identify_ok(&other));
+            let mut wrong_catalog = catalog;
+            wrong_catalog[index] = value;
+            assert!(!identify_serial(&wrong_catalog, catalog_serial));
         }
     }
+}
+
+// Separate feature-only catalog device. No normal kernel or app can mount it.
+// The old note fixture's serial never grants this authority.
+#[cfg(feature = "qemu-storage-catalog")]
+mod catalog_probe {
+    use super::*;
+    use sorveth_note::{
+        catalog::{self, Geometry},
+        catalog_io::{self, BlockDevice, Volume},
+    };
+    const ID: &[u8; 20] = b"SVCAT-VM-DATA-ONLY  ";
+    const A: [u8; 1407] = [0x35; 1407];
+    const B: [u8; 513] = [0x92; 513];
+    const C: [u8; 1800] = [0x71; 1800];
+    struct CatalogDisk(Disk, Geometry);
+    impl BlockDevice for CatalogDisk {
+        type Error = Failure;
+        fn geometry(&self) -> Geometry {
+            self.1
+        }
+        fn read_sector(&mut self, index: u32) -> Result<Slot, Failure> {
+            unsafe { self.0.read_lba(index) }
+        }
+        fn write_sector(&mut self, index: u32, bytes: &Slot) -> Result<(), Failure> {
+            unsafe { self.0.write_lba(index, bytes) }
+        }
+        fn flush(&mut self) -> Result<(), Failure> {
+            unsafe { self.0.flush() }
+        }
+    }
+    fn check() -> Result<(), Failure> {
+        let disk = unsafe { Disk::bind_serial(ID) }?;
+        let mut disk = CatalogDisk(
+            disk,
+            Geometry::new(*b"SORVETH-CAT-V001", 4096).map_err(|_| Failure::Record)?,
+        );
+        let mut volume = Volume::new(&mut disk);
+        match volume.catalog() {
+            Err(catalog_io::Error::Catalog(catalog::Error::Unformatted)) => {
+                volume.format_blank().map_err(|_| Failure::Record)?;
+                volume
+                    .put(None, "Research", &A)
+                    .map_err(|_| Failure::Record)?;
+                volume
+                    .put(None, "Reference", &B)
+                    .map_err(|_| Failure::Record)?;
+                volume
+                    .put(Some(1), "Research", &C)
+                    .map_err(|_| Failure::Record)?;
+                volume
+                    .rename(1, "Revised research")
+                    .map_err(|_| Failure::Record)?;
+                crate::serial::write_line(
+                    "SORVETH CATALOG: multi-sector transactions flushed and reread",
+                );
+            }
+            Ok(c) if c.generation() == 5 => {
+                crate::serial::write_line("SORVETH CATALOG: existing catalog recovered");
+            }
+            _ => return Err(Failure::Record),
+        }
+        let c = volume.catalog().map_err(|_| Failure::Record)?;
+        if c.generation() != 5
+            || c.files().count() != 2
+            || c.find(1).map(|f| f.name()) != Some("Revised research")
+            || c.find(2).map(|f| f.name()) != Some("Reference")
+        {
+            return Err(Failure::Record);
+        }
+        let mut a = [0; 1800];
+        let mut b = [0; 513];
+        volume.read_file(1, &mut a).map_err(|_| Failure::Record)?;
+        volume.read_file(2, &mut b).map_err(|_| Failure::Record)?;
+        if a != C || b != B {
+            return Err(Failure::Record);
+        }
+        crate::serial::write_line("SORVETH CATALOG: exact contents and identities verified");
+        Ok(())
+    }
+    pub(super) fn run() -> ! {
+        let code = match check() {
+            Ok(()) => 0x10,
+            Err(Failure::WrongDevice) => {
+                crate::serial::write_line("SORVETH CATALOG: refused wrong device");
+                0x11
+            }
+            Err(_) => {
+                crate::serial::write_line("SORVETH CATALOG: refused invalid or nonblank volume");
+                0x12
+            }
+        };
+        unsafe { out8(0xf4, code) };
+        crate::halt_forever()
+    }
+}
+#[cfg(feature = "qemu-storage-catalog")]
+pub(crate) fn storage_probe() -> ! {
+    catalog_probe::run()
 }

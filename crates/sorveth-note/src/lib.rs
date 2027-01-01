@@ -4,6 +4,7 @@
 //! plans writes; it has no disk access and cannot grant any storage authority.
 
 pub mod catalog;
+pub mod catalog_io;
 pub mod names;
 
 pub const SLOT_SIZE: usize = 512;

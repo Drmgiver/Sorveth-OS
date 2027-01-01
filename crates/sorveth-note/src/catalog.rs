@@ -43,6 +43,9 @@ impl Geometry {
         }
         Ok(Self { volume, sectors })
     }
+    pub fn sectors(self) -> u32 {
+        self.sectors
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,5 +1,5 @@
 # M3-X: reusable extent catalog (host prototype)
- 
+
 M3-W proved four native note identities across independent guest boots. Their
 sector pairs are fixed; adding more identities is not a scalable storage model.
 This increment introduces a separate, heap-free metadata planner in
@@ -57,3 +57,27 @@ conflicting, malformed checksummed records, capacity and exhaustion.
 Next: bind a separate disposable VM volume, enforce scoped authorization and
 transaction ordering in a privileged storage service, add byte-level disk
 oracles and fresh-boot recovery before using it in the Notes app.
+
+## M3-Y: serialized transaction executor and native fixture gate
+
+`catalog_io::Volume` binds an exclusively borrowed, already authorized block
+device. It constructs private plans from the current metadata, scans the entire
+device before explicit initialization, writes zero-padded data, flushes and
+compares each actual readback sector, rereads unchanged old catalog sectors, then
+publishes and flushes exactly the alternate catalog. It checks both catalog
+sectors byte-for-byte after publication. A failure after attempted publication
+is explicitly uncertain; reopen instead of assuming that the old revision won.
+File reads are identity-scoped, verify CRC/length and padding, and scrub the
+destination on failure. Host tests inject an I/O failure at every operation
+boundary and check that the old or fully verified new revision remains.
+
+A separate feature-only QEMU probe binds a 2 MiB secondary IDE device with
+serial SVCAT-VM-DATA-ONLY, not the existing note serial. The same bounded
+controller checks and explicit sector limit apply. It exercises a new catalog,
+two variable-sized files, copy-on-write replacement and metadata-only rename,
+then checks readback. The guest smoke script independently reconstructs the entire
+raw image with Python CRCs, boots a new VM, checks exact names and bytes again,
+and requires the disk SHA to stay unchanged. Wrong serial, dirty tail despite
+blank metadata, and legacy foreign header must be refused without modifying
+their disks. This native gate is not yet a general file API or integration into
+the Notes UI, and must pass CI before being called guest-verified.

@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 qemu-space = ["qemu-user"]
+qemu-storage-catalog = ["dep:sorveth-note"]
 qemu-note-disk = ["dep:sorveth-note"]
 qemu-note-names = ["dep:sorveth-note"]
 qemu-note-editor = ["qemu-space", "dep:sorveth-note"]
