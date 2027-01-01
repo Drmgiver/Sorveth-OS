@@ -16,6 +16,8 @@ jobs:
         run: cargo test -p sorveth-abi -p sorveth-cap -p sorveth-memory -p sorveth-frames -p sorveth-paging -p sorveth-ipc -p sorveth-task -p sorveth-exchange -p sorveth-broker -p sorveth-core -p sorveth-note
       - name: Note fixture device identity test
         run: cargo test -p sorveth-core --features qemu-note-disk note_disk::tests
+      - name: Scoped catalog service host tests
+        run: cargo test -p sorveth-core --features qemu-storage-catalog --lib catalog_service::tests
       - name: Native note editor host tests
         run: cargo test -p sorveth-core --features qemu-note-editor
       - name: Build and preflight independent native ELF fixture

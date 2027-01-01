@@ -76,6 +76,8 @@ boot() {
 }
 # No existing note identity is valid for this separate feature.
 boot first "$TMP/data.img" SVCAT-VM-DATA-ONLY 33
+grep -Fx 'SORVETH CATALOG: file scope, read-only and revoked grants enforced' "$TMP/catalog-first.log"
+grep -Fx 'SORVETH CATALOG: stale revision requests refused' "$TMP/catalog-first.log"
 grep -Fx 'SORVETH CATALOG: multi-sector transactions flushed and reread' "$TMP/catalog-first.log"
 grep -Fx 'SORVETH CATALOG: exact contents and identities verified' "$TMP/catalog-first.log"
 python3 - "$TMP/data.img" <<'PYVERIFY'
@@ -102,6 +104,7 @@ PYVERIFY
 sha256sum "$TMP/data.img" > "$TMP/saved.sha"
 boot restart "$TMP/data.img" SVCAT-VM-DATA-ONLY 33
 grep -Fx 'SORVETH CATALOG: existing catalog recovered' "$TMP/catalog-restart.log"
+grep -Fx 'SORVETH CATALOG: file scope, read-only and revoked grants enforced' "$TMP/catalog-restart.log"
 grep -Fx 'SORVETH CATALOG: exact contents and identities verified' "$TMP/catalog-restart.log"
 sha256sum -c "$TMP/saved.sha"
 printf 'x' | dd of="$TMP/nonblank.img" bs=1 seek=2097151 conv=notrunc status=none

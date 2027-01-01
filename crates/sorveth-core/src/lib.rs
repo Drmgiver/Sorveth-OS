@@ -6,6 +6,8 @@
 
 #[cfg(target_arch = "x86_64")]
 mod address_scheduler;
+#[cfg(feature = "qemu-storage-catalog")]
+mod catalog_service;
 mod fibers;
 mod image_page_tables;
 mod image_sections;

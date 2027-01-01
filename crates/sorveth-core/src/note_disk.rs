@@ -708,37 +708,112 @@ mod catalog_probe {
         }
     }
     fn check() -> Result<(), Failure> {
+        use crate::catalog_service::{Error as ServiceError, Service};
+        use sorveth_cap::{Handle, Rights};
+
         let disk = unsafe { Disk::bind_serial(ID) }?;
         let mut disk = CatalogDisk(
             disk,
             Geometry::new(*b"SORVETH-CAT-V001", 4096).map_err(|_| Failure::Record)?,
         );
         let mut volume = Volume::new(&mut disk);
-        match volume.catalog() {
+        let fresh = match volume.catalog() {
             Err(catalog_io::Error::Catalog(catalog::Error::Unformatted)) => {
                 volume.format_blank().map_err(|_| Failure::Record)?;
-                volume
-                    .put(None, "Research", &A)
-                    .map_err(|_| Failure::Record)?;
-                volume
-                    .put(None, "Reference", &B)
-                    .map_err(|_| Failure::Record)?;
-                volume
-                    .put(Some(1), "Research", &C)
-                    .map_err(|_| Failure::Record)?;
-                volume
-                    .rename(1, "Revised research")
-                    .map_err(|_| Failure::Record)?;
-                crate::serial::write_line(
-                    "SORVETH CATALOG: multi-sector transactions flushed and reread",
-                );
+                true
             }
             Ok(c) if c.generation() == 5 => {
                 crate::serial::write_line("SORVETH CATALOG: existing catalog recovered");
+                false
             }
             _ => return Err(Failure::Record),
+        };
+        // The supervisor is the only code that selects and grants a file.
+        // The request path below receives a scoped handle and revision, not
+        // a device, path, file id, extent or mutable catalog from the caller.
+        let mut service = Service::new(volume).map_err(|_| Failure::Record)?;
+        if fresh {
+            if service
+                .provision("Research", &A)
+                .map_err(|_| Failure::Record)?
+                != 1
+                || service
+                    .provision("Reference", &B)
+                    .map_err(|_| Failure::Record)?
+                    != 2
+            {
+                return Err(Failure::Record);
+            }
         }
-        let c = volume.catalog().map_err(|_| Failure::Record)?;
+        let a = service
+            .grant(1, Rights::READ | Rights::WRITE)
+            .map_err(|_| Failure::Record)?;
+        let b = service
+            .grant(2, Rights::READ)
+            .map_err(|_| Failure::Record)?;
+        let a0 = service.inspect(a).map_err(|_| Failure::Record)?;
+        let b0 = service.inspect(b).map_err(|_| Failure::Record)?;
+        let mut rejected = [0xff; 513];
+        if service.replace(b, b0, &B) != Err(ServiceError::Authority)
+            || service.rename(b, b0, "Rejected") != Err(ServiceError::Authority)
+            || service.remove(a, a0) != Err(ServiceError::Authority)
+            || service.read(a, b0, &mut rejected) != Err(ServiceError::Authority)
+            || rejected != [0; 513]
+            || service.inspect(Handle::from_raw(0)) != Err(ServiceError::Authority)
+        {
+            return Err(Failure::Record);
+        }
+        let temporary = service
+            .grant(2, Rights::READ)
+            .map_err(|_| Failure::Record)?;
+        let t0 = service.inspect(temporary).map_err(|_| Failure::Record)?;
+        service.revoke(temporary).map_err(|_| Failure::Record)?;
+        let replacement = service
+            .grant(2, Rights::READ)
+            .map_err(|_| Failure::Record)?;
+        rejected.fill(0xff);
+        if replacement == temporary
+            || service.read(temporary, t0, &mut rejected) != Err(ServiceError::Authority)
+            || rejected != [0; 513]
+        {
+            return Err(Failure::Record);
+        }
+        crate::serial::write_line(
+            "SORVETH CATALOG: file scope, read-only and revoked grants enforced",
+        );
+
+        if fresh {
+            let mut original = [0; 1407];
+            service
+                .read(a, a0, &mut original)
+                .map_err(|_| Failure::Record)?;
+            if original != A {
+                return Err(Failure::Record);
+            }
+            let changed = service.replace(a, a0, &C).map_err(|_| Failure::Record)?;
+            if service.replace(a, a0, &A) != Err(ServiceError::Stale)
+                || service.rename(a, a0, "Stale") != Err(ServiceError::Stale)
+            {
+                return Err(Failure::Record);
+            }
+            rejected.fill(0xff);
+            if service.read(b, b0, &mut rejected) != Err(ServiceError::Stale)
+                || rejected != [0; 513]
+            {
+                return Err(Failure::Record);
+            }
+            let renamed = service
+                .rename(a, changed, "Revised research")
+                .map_err(|_| Failure::Record)?;
+            if renamed.id() != 1 || renamed.name() != "Revised research" || renamed.len() != 1800 {
+                return Err(Failure::Record);
+            }
+            crate::serial::write_line("SORVETH CATALOG: stale revision requests refused");
+            crate::serial::write_line(
+                "SORVETH CATALOG: multi-sector transactions flushed and reread",
+            );
+        }
+        let c = service.inventory().map_err(|_| Failure::Record)?;
         if c.generation() != 5
             || c.files().count() != 2
             || c.find(1).map(|f| f.name()) != Some("Revised research")
@@ -746,11 +821,17 @@ mod catalog_probe {
         {
             return Err(Failure::Record);
         }
-        let mut a = [0; 1800];
-        let mut b = [0; 513];
-        volume.read_file(1, &mut a).map_err(|_| Failure::Record)?;
-        volume.read_file(2, &mut b).map_err(|_| Failure::Record)?;
-        if a != C || b != B {
+        let a1 = service.inspect(a).map_err(|_| Failure::Record)?;
+        let b1 = service.inspect(b).map_err(|_| Failure::Record)?;
+        let mut first = [0; 1800];
+        let mut second = [0; 513];
+        service
+            .read(a, a1, &mut first)
+            .map_err(|_| Failure::Record)?;
+        service
+            .read(b, b1, &mut second)
+            .map_err(|_| Failure::Record)?;
+        if first != C || second != B {
             return Err(Failure::Record);
         }
         crate::serial::write_line("SORVETH CATALOG: exact contents and identities verified");
