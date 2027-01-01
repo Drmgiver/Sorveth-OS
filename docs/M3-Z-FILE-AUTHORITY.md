@@ -13,7 +13,9 @@ kernel-selected, session-local file service. The supervisor alone selects a
 volume, provisions a new file, grants a specific existing identity and lists
 inventory. A bounded table of 16 capabilities then resolves each request to
 that identity. READ permits inspection and verified data read, WRITE permits
-replacement and rename, and MANAGE permits removal. Every grant requires READ;
+content replacement, and MANAGE permits metadata rename and removal. M4-C
+separates rename from WRITE; a content grant cannot rename, and a metadata
+grant cannot replace file contents. Every grant requires READ;
 no other rights or arbitrary raw sector/path/device selection are accepted.
 The request is limited to 64 KiB, with explicit rejection rather than
 truncation. The catalog format and on-disk limit are unchanged.

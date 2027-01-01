@@ -38,7 +38,7 @@ cleanup() {
     wait "$QEMU_PID" 2>/dev/null || true
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
-    for mode in first restart wrong nonblank foreign; do
+    for mode in first restart wrong nonblank foreign management-first management-restart; do
       [[ -d "$TMP/$mode" ]] || continue
       dest="$SORVETH_QEMU_ARTIFACT_DIR/catalog-space/$mode"
       mkdir -p "$dest"
@@ -54,6 +54,7 @@ cleanup() {
 trap cleanup EXIT
 EFI="$PWD/target/x86_64-unknown-uefi/release/sorveth-boot.efi"
 truncate -s 2M "$TMP/data.img"
+truncate -s 2M "$TMP/management.img"
 truncate -s 2M "$TMP/wrong.img"
 truncate -s 2M "$TMP/nonblank.img"
 truncate -s 2M "$TMP/foreign.img"
@@ -123,3 +124,32 @@ boot foreign "$TMP/foreign.img" SVSPACE-CATALOG-ONLY 37
 grep -Fx 'SORVETH CATALOG SPACE: refused invalid or nonblank volume' "$TMP/foreign/serial.log"
 sha256sum -c "$TMP/refused.sha"
 echo 'Catalog-backed native Space keyboard and pointer, save, discard, reopen and cold boot verified'
+# Separate full blank fixture for lifecycle tests; previous M4-B oracle
+# remains untouched. Independent byte-for-byte metadata/data witnesses.
+boot management-first "$TMP/management.img" SVSPACE-CATALOG-ONLY 0
+python3 - "$TMP/management.img" <<'PYMANAGE'
+import pathlib,struct,sys,zlib
+disk=pathlib.Path(sys.argv[1]).read_bytes()
+expected=bytearray(2*1024*1024)
+def meta(gen,title):
+    s=bytearray(512);s[:8]=b"SVCAT1\r\n"
+    struct.pack_into("<H",s,8,1);s[12:28]=b"SORVETH-SPACE-01"
+    struct.pack_into("<IQI",s,28,4096,gen,5)
+    for i,(identity,lba,payload,name) in enumerate([(1,2,b"ALPHA",b"Alpha"),(2,3,b"BETA",b"Beta"),(3,4,b"\x99"*513,b"Archive"),(4,6,b"HELLO",title)]):
+        off=48+56*i
+        struct.pack_into("<IIII",s,off,identity,lba,len(payload),zlib.crc32(payload))
+        s[off+16:off+16+len(name)]=name
+    struct.pack_into("<I",s,44,zlib.crc32(s))
+    return s
+expected[:512]=meta(7,b"PROJECT2")
+expected[512:1024]=meta(6,b"PROJECT")
+for lba,body in [(2,b"ALPHA"),(3,b"BETA"),(4,b"\x99"*513),(6,b"HELLO")]:
+    expected[lba*512:lba*512+len(body)]=body
+assert disk==expected,"native lifecycle media mismatch"
+print("Exact created and renamed stable ID, metadata generations and all data bytes verified")
+PYMANAGE
+sha256sum "$TMP/management.img" > "$TMP/management.sha"
+boot management-restart "$TMP/management.img" SVSPACE-CATALOG-ONLY 0
+sha256sum -c "$TMP/management.sha"
+echo 'Native catalog create, rename, cancellation, no-overwrite and persistence verified'
+

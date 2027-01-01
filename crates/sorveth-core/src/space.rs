@@ -393,6 +393,12 @@ impl Scene {
         let y = (y as i32 + event.dy).clamp(0, h as i32 - 1) as u32;
         self.pointer = Some((x, y));
         #[cfg(feature = "qemu-catalog-space")]
+        if self.catalog.name_dialog.is_some() {
+            self.pressed = event.left;
+            self.drag = None;
+            return None;
+        }
+        #[cfg(feature = "qemu-catalog-space")]
         if let Some(browser) = self.catalog.browser.as_mut() {
             let action = browser.pointer(x, y, w, h, event.left, self.pressed);
             self.pressed = event.left;
@@ -486,6 +492,8 @@ impl Scene {
                 surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
                 surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
             } else if self.catalog.note.is_none() {
+                surface.text(16, height - 158, "F8 NEW NOTE", 1, FOCUSED);
+                surface.text(16, height - 126, "F6 RENAME FILE", 1, FOCUSED);
                 surface.text(16, height - 110, self.catalog.status, 1, TEXT);
             }
         }
@@ -633,6 +641,10 @@ impl Scene {
         if let Some(browser) = &self.catalog.browser {
             browser.draw(width, height, surface);
         }
+        #[cfg(feature = "qemu-catalog-space")]
+        if let Some(dialog) = &self.catalog.name_dialog {
+            dialog.draw(width, height, surface);
+        }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
             surface.rect(x, y, 9, 3, TEXT);
@@ -743,6 +755,10 @@ impl Keyboard {
         #[cfg(feature = "qemu-note-editor")]
         if byte == if self.translated { 0x42 } else { 0x0a } {
             return Some(Action::BrowseNew);
+        }
+        #[cfg(feature = "qemu-catalog-space")]
+        if byte == if self.translated { 0x40 } else { 0x0b } {
+            return Some(Action::NoteRename);
         }
         #[cfg(feature = "qemu-catalog-space")]
         if self.browsing {
@@ -956,6 +972,8 @@ pub(crate) fn run(
                 #[cfg(feature = "qemu-catalog-space")]
                 {
                     keyboard.browsing |= scene.catalog.browser.is_some();
+                    keyboard.renaming |= scene.catalog.name_dialog.is_some();
+                    keyboard.editing |= scene.catalog.name_dialog.is_some();
                 }
             }
             keyboard.feed(byte)

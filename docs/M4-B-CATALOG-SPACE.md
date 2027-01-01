@@ -56,3 +56,12 @@ foreign metadata and nonblank tail fixtures are rejected unchanged.
 All earlier gates remain required. The new guest gate is staged, not
 yet verified; the next step after it passes is interactive creation and
 renaming using trusted catalog supervisor intents.
+
+
+**Verified January 1:** exact push 53166004516, head
+6119c28ccb008c1e58cb7893f04abaf12e851888, all three CI jobs green.
+SHA-verified QEMU diagnostics artifact 18412427972 (SHA-256
+4961eb36451b94af69f9f2135ac63ccee1d9de1e735941880ed2edd8409e0b95)
+contains the native browser, original and saved Alpha, pointer-opened
+Beta, fresh boot and refused media evidence. This establishes actual
+interactive catalog-backed Space, not merely a host-side parser.

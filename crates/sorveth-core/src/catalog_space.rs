@@ -4,13 +4,13 @@
 use super::{Action, Scene, Surface, FOCUSED, INK, TEXT};
 use crate::{
     catalog_note::{CatalogNote, Error as NoteError},
-    catalog_service::Service,
+    catalog_service::{Error as ServiceError, Service},
     note_editor::{EditResult, Event, CAPACITY},
 };
 use sorveth_cap::Rights;
 use sorveth_note::{
-    catalog::{Catalog, File, MAX_FILES, MAX_NAME},
-    catalog_io::BlockDevice,
+    catalog::{Catalog, Error as CatalogError, File, MAX_FILES, MAX_NAME},
+    catalog_io::{self, BlockDevice},
 };
 
 const ROW_HEIGHT: u32 = 22;
@@ -50,17 +50,21 @@ fn decimal(mut id: u32) -> ([u8; 10], usize) {
 
 pub(super) struct Browser {
     entries: [Option<File>; MAX_FILES],
+    baseline: Catalog,
+    renaming: bool,
     pressed: Option<usize>,
 }
 
 impl Browser {
-    fn new(catalog: Catalog) -> Self {
+    fn new(catalog: Catalog, renaming: bool) -> Self {
         let mut entries = [None; MAX_FILES];
         for (slot, file) in entries.iter_mut().zip(catalog.files()) {
             *slot = Some(*file);
         }
         Self {
             entries,
+            baseline: catalog,
+            renaming,
             pressed: None,
         }
     }
@@ -118,7 +122,17 @@ impl Browser {
         let (x, y, w) = Self::frame(width, height);
         surface.rect(x, y, w, BROWSER_HEIGHT, FOCUSED);
         surface.rect(x + 2, y + 2, w - 4, BROWSER_HEIGHT - 4, INK);
-        surface.text(x + 8, y + 8, "SAVED FILES", 2, FOCUSED);
+        surface.text(
+            x + 8,
+            y + 8,
+            if self.renaming {
+                "RENAME FILES"
+            } else {
+                "SAVED FILES"
+            },
+            2,
+            FOCUSED,
+        );
         for (row, entry) in self.entries.iter().enumerate() {
             let top = y + 26 + row as u32 * ROW_HEIGHT;
             surface.text(x + 8, top, ROW_KEYS[row], 1, FOCUSED);
@@ -143,7 +157,9 @@ impl Browser {
                 surface.text(
                     x + 112,
                     top + 9,
-                    if file.len() as usize > CAPACITY {
+                    if self.renaming {
+                        "RENAME FILE"
+                    } else if file.len() as usize > CAPACITY {
                         "TOO LARGE"
                     } else {
                         "OPEN NOTE"
@@ -162,6 +178,157 @@ impl Browser {
             1,
             TEXT,
         );
+    }
+}
+
+// A modal name edit is an explicit trusted user intent. It carries the
+// exact catalog observed when opening, not an app-supplied handle or ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NameIntent {
+    Create,
+    Rename(File),
+}
+pub(super) struct NameDialog {
+    baseline: Catalog,
+    intent: NameIntent,
+    bytes: [u8; MAX_NAME],
+    len: usize,
+    status: &'static str,
+}
+
+impl NameDialog {
+    fn new(baseline: Catalog, intent: NameIntent) -> Self {
+        Self {
+            baseline,
+            intent,
+            bytes: [0; MAX_NAME],
+            len: 0,
+            status: "TYPE A NAME",
+        }
+    }
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap()
+    }
+    fn append(&mut self, ch: u8) {
+        if self.len < MAX_NAME && (ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b' ') {
+            self.bytes[self.len] = ch;
+            self.len += 1;
+            self.status = "ENTER TO CONFIRM";
+        } else if self.len == MAX_NAME {
+            self.status = "NAME FULL";
+        }
+    }
+    fn backspace(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+            self.bytes[self.len] = 0;
+        }
+        self.status = "ENTER TO CONFIRM";
+    }
+    pub(super) fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
+        let (x, y, w) = Browser::frame(width, height);
+        surface.rect(x, y, w, 130, FOCUSED);
+        surface.rect(x + 2, y + 2, w - 4, 126, INK);
+        let title = match self.intent {
+            NameIntent::Create => "NEW NOTE",
+            NameIntent::Rename(_) => "RENAME FILE",
+        };
+        surface.text(x + 8, y + 8, title, 2, FOCUSED);
+        if let NameIntent::Rename(file) = self.intent {
+            let (bytes, len) = display_name(file.name());
+            surface.text(
+                x + 8,
+                y + 32,
+                core::str::from_utf8(&bytes[..len]).unwrap(),
+                1,
+                TEXT,
+            );
+            surface.text(x + 8, y + 43, "ID", 1, FOCUSED);
+            let (digits, start) = decimal(file.id());
+            surface.text(
+                x + 26,
+                y + 43,
+                core::str::from_utf8(&digits[start..]).unwrap(),
+                1,
+                TEXT,
+            );
+        }
+        surface.text(x + 8, y + 61, self.text(), 1, TEXT);
+        surface.text(x + 8, y + 78, self.status, 1, FOCUSED);
+        surface.text(x + 8, y + 107, "ENTER CONFIRM  ESC CANCEL", 1, TEXT);
+    }
+
+    fn commit<B: BlockDevice>(
+        &self,
+        service: &mut Service<'_, B>,
+    ) -> Result<NameOutcome, &'static str> {
+        let name = self.text();
+        if name.is_empty() || name.starts_with(' ') || name.ends_with(' ') {
+            return Err("NAME REQUIRED");
+        }
+        let current = service.inventory().map_err(storage_status)?;
+        if current != self.baseline {
+            return Err("STORAGE CHANGED");
+        }
+        let id = match self.intent {
+            NameIntent::Create => {
+                if current.files().count() == MAX_FILES {
+                    return Err("CATALOG FULL");
+                }
+                let id = service.provision(name, &[]).map_err(storage_status)?;
+                return Ok(NameOutcome::Created(id));
+            }
+            NameIntent::Rename(file) => {
+                if current.find(file.id()).copied() != Some(file) {
+                    return Err("STORAGE CHANGED");
+                }
+                if file.name() == name {
+                    return Ok(NameOutcome::Unchanged);
+                }
+                file.id()
+            }
+        };
+        // Only the selected identity gets transient metadata authority.
+        // READ|MANAGE cannot replace bytes, and the native Notes app
+        // never receives the grant, even while this modal is on screen.
+        let grant = service
+            .grant(id, Rights::READ | Rights::MANAGE)
+            .map_err(storage_status)?;
+        let result = (|| {
+            let snapshot = service.inspect(grant).map_err(storage_status)?;
+            let renamed = service
+                .rename(grant, snapshot, name)
+                .map_err(storage_status)?;
+            if renamed.id() != id || renamed.name() != name || renamed.len() != snapshot.len() {
+                crate::halt_forever();
+            }
+            Ok(NameOutcome::Renamed)
+        })();
+        if service.revoke(grant).is_err() {
+            crate::halt_forever();
+        }
+        result
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum NameOutcome {
+    Created(u32),
+    Renamed,
+    Unchanged,
+}
+
+fn storage_status<E>(error: ServiceError<E>) -> &'static str {
+    match error {
+        ServiceError::Stale => "STORAGE CHANGED",
+        ServiceError::Storage(catalog_io::Error::Catalog(CatalogError::DuplicateName)) => {
+            "NAME EXISTS"
+        }
+        ServiceError::Storage(catalog_io::Error::Catalog(CatalogError::Full)) => "CATALOG FULL",
+        ServiceError::RecoveryRequired | ServiceError::Storage(catalog_io::Error::Uncertain) => {
+            "RECOVERY REQUIRED"
+        }
+        _ => "STORAGE REFUSED",
     }
 }
 
@@ -224,6 +391,7 @@ impl NoteView {
 #[derive(Default)]
 pub(super) struct View {
     pub(super) browser: Option<Browser>,
+    pub(super) name_dialog: Option<NameDialog>,
     pub(super) note: Option<NoteView>,
     pub(super) status: &'static str,
 }
@@ -373,6 +541,56 @@ impl Controller {
         service: &mut Service<'_, B>,
         action: Action,
     ) -> bool {
+        if scene.catalog.name_dialog.is_some() {
+            match action {
+                Action::CloseFocused => {
+                    scene.catalog.name_dialog = None;
+                    Self::status(scene, "", "SORVETH CATALOG SPACE: name cancelled");
+                }
+                Action::NoteChar(ch) => {
+                    scene.catalog.name_dialog.as_mut().unwrap().append(ch);
+                    crate::serial::write_line("SORVETH CATALOG SPACE: name edited");
+                }
+                Action::NoteBackspace => {
+                    scene.catalog.name_dialog.as_mut().unwrap().backspace();
+                    crate::serial::write_line("SORVETH CATALOG SPACE: name edited");
+                }
+                Action::RenameConfirm => {
+                    let dialog = scene.catalog.name_dialog.take().unwrap();
+                    match dialog.commit(service) {
+                        Ok(NameOutcome::Created(id)) => {
+                            crate::serial::write_line("SORVETH CATALOG SPACE: file created");
+                            let file = service.inventory().ok().and_then(|c| c.find(id).copied());
+                            if let Some(file) = file {
+                                self.open(scene, service, file);
+                            } else {
+                                Self::status(
+                                    scene,
+                                    "CREATED REOPEN FILES",
+                                    "SORVETH CATALOG SPACE: created file lookup refused",
+                                );
+                            }
+                        }
+                        Ok(NameOutcome::Renamed) => Self::status(
+                            scene,
+                            "FILE RENAMED",
+                            "SORVETH CATALOG SPACE: file renamed",
+                        ),
+                        Ok(NameOutcome::Unchanged) => Self::status(
+                            scene,
+                            "NO CHANGES",
+                            "SORVETH CATALOG SPACE: unchanged name",
+                        ),
+                        Err(status) => {
+                            scene.catalog.name_dialog = Some(NameDialog { status, ..dialog });
+                            crate::serial::write_line("SORVETH CATALOG SPACE: name refused");
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
         if scene.catalog.browser.is_some() {
             match action {
                 Action::CloseFocused => {
@@ -385,15 +603,21 @@ impl Controller {
                         crate::serial::write_line("SORVETH CATALOG SPACE: empty row refused");
                         return true;
                     };
-                    scene.catalog.browser = None;
-                    self.open(scene, service, file);
+                    let browser = scene.catalog.browser.take().unwrap();
+                    if browser.renaming {
+                        scene.catalog.name_dialog =
+                            Some(NameDialog::new(browser.baseline, NameIntent::Rename(file)));
+                        crate::serial::write_line("SORVETH CATALOG SPACE: rename dialog opened");
+                    } else {
+                        self.open(scene, service, file);
+                    }
                 }
                 _ => {}
             }
             return true;
         }
         match action {
-            Action::BrowseNotes if scene.active == 0 => {
+            Action::BrowseNew | Action::NoteRename | Action::BrowseNotes if scene.active == 0 => {
                 if self.note.is_some() {
                     scene.focus[0] = 0;
                     Self::status(
@@ -402,9 +626,33 @@ impl Controller {
                         "SORVETH CATALOG SPACE: browse refused active note",
                     );
                 } else if let Ok(catalog) = service.inventory() {
-                    scene.catalog.browser = Some(Browser::new(catalog));
                     scene.drag = None;
-                    crate::serial::write_line("SORVETH CATALOG SPACE: browser opened");
+                    match action {
+                        Action::BrowseNew if catalog.files().count() == MAX_FILES => {
+                            Self::status(
+                                scene,
+                                "CATALOG FULL",
+                                "SORVETH CATALOG SPACE: create refused full",
+                            );
+                        }
+                        Action::BrowseNew => {
+                            scene.catalog.name_dialog =
+                                Some(NameDialog::new(catalog, NameIntent::Create));
+                            crate::serial::write_line(
+                                "SORVETH CATALOG SPACE: create dialog opened",
+                            );
+                        }
+                        Action::NoteRename => {
+                            scene.catalog.browser = Some(Browser::new(catalog, true));
+                            crate::serial::write_line(
+                                "SORVETH CATALOG SPACE: rename browser opened",
+                            );
+                        }
+                        _ => {
+                            scene.catalog.browser = Some(Browser::new(catalog, false));
+                            crate::serial::write_line("SORVETH CATALOG SPACE: browser opened");
+                        }
+                    }
                 } else {
                     Self::status(
                         scene,
@@ -492,10 +740,11 @@ mod tests {
     use super::*;
     #[test]
     fn browse_pointer_requires_same_press_release_and_bounded_rows() {
-        let mut browser = Browser {
-            entries: [None; MAX_FILES],
-            pressed: None,
-        };
+        let g = sorveth_note::catalog::Geometry::new(*b"SORVETH-SPACE-01", 64).unwrap();
+        let mut slots = [[0; sorveth_note::SLOT_SIZE]; 2];
+        let p = sorveth_note::catalog::format(g, &slots).unwrap();
+        slots[p.index] = p.metadata;
+        let mut browser = Browser::new(sorveth_note::catalog::open(g, &slots).unwrap(), false);
         let (x, y, _) = Browser::frame(800, 600);
         let p = |b: &mut Browser, row, down, previous| {
             b.pointer(x + 5, y + 25 + row * ROW_HEIGHT, 800, 600, down, previous)
@@ -523,7 +772,7 @@ mod tests {
             let p = catalog::put(g, &slots, None, name, b"NOTE").unwrap();
             slots[p.index] = p.metadata;
         }
-        let before = Browser::new(catalog::open(g, &slots).unwrap());
+        let before = Browser::new(catalog::open(g, &slots).unwrap(), false);
         let old = before.selected(0).unwrap();
         assert_eq!(old.id(), 1);
         let p = catalog::remove(g, &slots, 1).unwrap();
@@ -532,10 +781,156 @@ mod tests {
         slots[p.index] = p.metadata;
         let now = catalog::open(g, &slots).unwrap();
         assert!(now.find(old.id()).is_none());
-        let after = Browser::new(now);
+        let after = Browser::new(now, false);
         assert_eq!(after.selected(0).unwrap().id(), 3);
         assert_eq!(after.selected(1).unwrap().id(), 2);
         assert_eq!(before.selected(0), Some(old));
+    }
+    struct TestDisk {
+        blocks: [sorveth_note::Slot; 32],
+        writes: usize,
+    }
+    impl BlockDevice for TestDisk {
+        type Error = ();
+        fn geometry(&self) -> sorveth_note::catalog::Geometry {
+            sorveth_note::catalog::Geometry::new(*b"SORVETH-SPACE-01", 32).unwrap()
+        }
+        fn read_sector(&mut self, index: u32) -> Result<sorveth_note::Slot, ()> {
+            Ok(self.blocks[index as usize])
+        }
+        fn write_sector(&mut self, index: u32, bytes: &sorveth_note::Slot) -> Result<(), ()> {
+            self.blocks[index as usize] = *bytes;
+            self.writes += 1;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+    fn named(c: Catalog, intent: NameIntent, name: &[u8]) -> NameDialog {
+        let mut dlg = NameDialog::new(c, intent);
+        for &byte in name {
+            dlg.append(byte);
+        }
+        dlg
+    }
+    #[test]
+    fn trusted_name_commit_rejects_blank_duplicate_stale_and_full_without_overwrite() {
+        use sorveth_note::catalog_io::Volume;
+        let mut disk = TestDisk {
+            blocks: [[0; sorveth_note::SLOT_SIZE]; 32],
+            writes: 0,
+        };
+        let mut volume = Volume::new(&mut disk);
+        volume.format_blank().unwrap();
+        let mut service = Service::new(volume).unwrap();
+        assert_eq!(service.provision("ALPHA", b"ORIGINAL"), Ok(1));
+        let first = service.inventory().unwrap();
+        for name in [b"".as_slice(), b" ", b" BAD", b"BAD "] {
+            assert_eq!(
+                named(first, NameIntent::Create, name).commit(&mut service),
+                Err("NAME REQUIRED")
+            );
+        }
+        assert_eq!(
+            named(first, NameIntent::Create, b"ALPHA").commit(&mut service),
+            Err("NAME EXISTS")
+        );
+        assert_eq!(service.inventory().unwrap(), first);
+        let stale = named(first, NameIntent::Rename(*first.find(1).unwrap()), b"STALE");
+        assert_eq!(
+            named(first, NameIntent::Create, b"PROJECT").commit(&mut service),
+            Ok(NameOutcome::Created(2))
+        );
+        let second = service.inventory().unwrap();
+        assert_eq!(second.find(2).unwrap().len(), 0);
+        assert_eq!(stale.commit(&mut service), Err("STORAGE CHANGED"));
+        assert_eq!(
+            named(first, NameIntent::Create, b"OLD BASE").commit(&mut service),
+            Err("STORAGE CHANGED")
+        );
+        let duplicate = named(
+            second,
+            NameIntent::Rename(*second.find(1).unwrap()),
+            b"PROJECT",
+        );
+        // Every failed metadata operation retires the temporary grant.
+        for _ in 0..40 {
+            assert_eq!(duplicate.commit(&mut service), Err("NAME EXISTS"));
+        }
+        assert_eq!(service.inventory().unwrap(), second);
+        let same = named(
+            second,
+            NameIntent::Rename(*second.find(1).unwrap()),
+            b"ALPHA",
+        );
+        assert_eq!(same.commit(&mut service), Ok(NameOutcome::Unchanged));
+        assert_eq!(service.inventory().unwrap(), second);
+        assert_eq!(
+            named(
+                second,
+                NameIntent::Rename(*second.find(1).unwrap()),
+                b"RENAMED"
+            )
+            .commit(&mut service),
+            Ok(NameOutcome::Renamed)
+        );
+        let third = service.inventory().unwrap();
+        assert_eq!(third.find(1).unwrap().name(), "RENAMED");
+        assert_eq!(third.find(1).unwrap().len(), 8);
+        let read = service.grant(1, Rights::READ).unwrap();
+        let snapshot = service.inspect(read).unwrap();
+        let mut payload = [0; 8];
+        service.read(read, snapshot, &mut payload).unwrap();
+        assert_eq!(&payload, b"ORIGINAL");
+        service.revoke(read).unwrap();
+        for name in ["A", "B", "C", "D", "E", "F"] {
+            service.provision(name, &[]).unwrap();
+        }
+        let full = service.inventory().unwrap();
+        assert_eq!(
+            named(full, NameIntent::Create, b"EXTRA").commit(&mut service),
+            Err("CATALOG FULL")
+        );
+        assert_eq!(service.inventory().unwrap(), full);
+        drop(service);
+        assert_eq!(disk.writes, 11); // format, first file (data+metadata), two metadata ops, six empty files
+    }
+    #[test]
+    fn modal_input_bound_and_pointer_cannot_forward_workspace_actions() {
+        use sorveth_note::catalog_io::Volume;
+        let mut disk = TestDisk {
+            blocks: [[0; sorveth_note::SLOT_SIZE]; 32],
+            writes: 0,
+        };
+        let mut volume = Volume::new(&mut disk);
+        let baseline = volume.format_blank().unwrap();
+        let mut dialog = named(baseline, NameIntent::Create, &[b'A'; MAX_NAME]);
+        dialog.append(b'B');
+        assert_eq!(dialog.text().len(), MAX_NAME);
+        assert_eq!(dialog.status, "NAME FULL");
+        dialog.backspace();
+        dialog.append(b'/');
+        assert_eq!(dialog.text().len(), MAX_NAME - 1);
+        dialog.append(b'2');
+        assert!(dialog.text().ends_with('2'));
+        let mut scene = Scene::default();
+        scene.catalog.name_dialog = Some(dialog);
+        let active = scene.active;
+        assert_eq!(
+            scene.pointer_event(
+                super::super::PointerEvent {
+                    dx: 80,
+                    dy: 60,
+                    left: true
+                },
+                800,
+                600
+            ),
+            None
+        );
+        assert_eq!(scene.active, active);
+        assert!(scene.drag.is_none());
     }
     #[test]
     fn name_display_and_identity_are_bounded() {

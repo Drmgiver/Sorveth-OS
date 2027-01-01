@@ -760,6 +760,7 @@ mod catalog_probe {
         let mut rejected = [0xff; 513];
         if service.replace(b, b0, &B) != Err(ServiceError::Authority)
             || service.rename(b, b0, "Rejected") != Err(ServiceError::Authority)
+            || service.rename(a, a0, "Rejected") != Err(ServiceError::Authority)
             || service.remove(a, a0) != Err(ServiceError::Authority)
             || service.read(a, b0, &mut rejected) != Err(ServiceError::Authority)
             || rejected != [0; 513]
@@ -794,9 +795,14 @@ mod catalog_probe {
             if original != A {
                 return Err(Failure::Record);
             }
+            let manage = service
+                .grant(1, Rights::READ | Rights::MANAGE)
+                .map_err(|_| Failure::Record)?;
+            let manage0 = service.inspect(manage).map_err(|_| Failure::Record)?;
             let changed = service.replace(a, a0, &C).map_err(|_| Failure::Record)?;
             if service.replace(a, a0, &A) != Err(ServiceError::Stale)
-                || service.rename(a, a0, "Stale") != Err(ServiceError::Stale)
+                || service.rename(manage, manage0, "Stale") != Err(ServiceError::Stale)
+                || service.rename(a, changed, "Rejected") != Err(ServiceError::Authority)
             {
                 return Err(Failure::Record);
             }
@@ -806,9 +812,14 @@ mod catalog_probe {
             {
                 return Err(Failure::Record);
             }
+            let manage1 = service.inspect(manage).map_err(|_| Failure::Record)?;
+            if service.replace(manage, manage1, &A) != Err(ServiceError::Authority) {
+                return Err(Failure::Record);
+            }
             let renamed = service
-                .rename(a, changed, "Revised research")
+                .rename(manage, manage1, "Revised research")
                 .map_err(|_| Failure::Record)?;
+            service.revoke(manage).map_err(|_| Failure::Record)?;
             if renamed.id() != 1 || renamed.name() != "Revised research" || renamed.len() != 1800 {
                 return Err(Failure::Record);
             }

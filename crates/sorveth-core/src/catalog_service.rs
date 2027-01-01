@@ -274,7 +274,11 @@ impl<'a, B: BlockDevice> Service<'a, B> {
         expected: Snapshot,
         name: &str,
     ) -> Result<Snapshot, Error<B::Error>> {
-        let current = self.current(handle, expected, Rights::READ | Rights::WRITE)?;
+        // Content WRITE is deliberately insufficient for metadata changes.
+        let current = self.current(handle, expected, Rights::READ | Rights::MANAGE)?;
+        if name == current.name() {
+            return Ok(current);
+        }
         let result = self.volume.rename(current.id(), name);
         let catalog = self.mutation(result)?;
         self.published(handle, current.id(), catalog)
@@ -389,6 +393,7 @@ mod tests {
         let before = (probe.reads.get(), probe.writes.get());
         assert_eq!(s.replace(b, b0, &[3; 600]), Err(Error::Authority));
         assert_eq!(s.rename(b, b0, "No"), Err(Error::Authority));
+        assert_eq!(s.rename(a, a0, "No"), Err(Error::Authority));
         assert_eq!(s.remove(a, a0), Err(Error::Authority));
         assert_eq!(s.read(a, b0, &mut bytes), Err(Error::Authority));
         assert_eq!(bytes, [0; 600]);
@@ -404,6 +409,30 @@ mod tests {
         assert_eq!(bytes, [1; 600]);
         drop(s);
         assert_eq!(disk.sectors, baseline);
+    }
+
+    #[test]
+    fn metadata_grant_cannot_replace_and_same_name_is_noop() {
+        let probe = IoProbe::default();
+        let mut disk = Disk::new(&probe);
+        setup(&mut disk);
+        let mut s = Service::new(Volume::new(&mut disk)).unwrap();
+        let managed = s.grant(1, Rights::READ | Rights::MANAGE).unwrap();
+        let snapshot = s.inspect(managed).unwrap();
+        let before = (probe.reads.get(), probe.writes.get());
+        assert_eq!(s.replace(managed, snapshot, b"NO"), Err(Error::Authority));
+        assert_eq!((probe.reads.get(), probe.writes.get()), before);
+        assert_eq!(s.rename(managed, snapshot, "First"), Ok(snapshot));
+        assert_eq!(probe.writes.get(), before.1);
+        let renamed = s.rename(managed, snapshot, "New name").unwrap();
+        assert_eq!(renamed.id(), snapshot.id());
+        assert_eq!(renamed.len(), snapshot.len());
+        assert_eq!(probe.writes.get(), before.1 + 1);
+        let mut bytes = [0; 600];
+        s.read(managed, renamed, &mut bytes).unwrap();
+        assert_eq!(bytes, [1; 600]);
+        s.revoke(managed).unwrap();
+        assert_eq!(s.rename(managed, renamed, "No"), Err(Error::Authority));
     }
 
     #[test]

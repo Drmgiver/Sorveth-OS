@@ -17,7 +17,9 @@ GLYPHS = {**note.GLYPHS, "l": [12,4,4,4,4,4,14], "p": [0,0,30,17,30,16,16],
           "r": [0,0,22,25,16,16,16], "c": [0,0,15,16,16,16,15],
           "i": [4,0,12,4,4,4,14], "v": [0,0,17,17,17,10,4],
           "5": [31,16,16,30,1,1,30], "6": [14,16,16,30,17,17,14],
-          "8": [14,17,17,14,17,17,14]}
+          "8": [14,17,17,14,17,17,14], "J": [7,2,2,2,18,18,12],
+          "Q": [14,17,17,17,21,18,13], "Z": [31,1,2,4,8,16,31],
+          "0": [14,17,19,21,25,17,14], "9": [14,17,17,15,1,1,14]}
 MINT = 0x49dfc2
 INK = 0x121e2f
 TEXT = 0xeaf3fc
@@ -55,6 +57,122 @@ def check_note(frame, label, body, status):
     glyphs(frame, label.ljust(18), x, y+36, 2, MINT)
     glyphs(frame, body.ljust(18), x, y+57, 2, TEXT)
     glyphs(frame, status.ljust(18), x, y+h//2-16, 1, MINT)
+
+
+def management_browser(frame, title, names):
+    w, h, _ = frame
+    x, y = w//4+26, h//4
+    glyphs(frame, title, x+8, y+8, 2, MINT)
+    for row, name in enumerate(names + ["EMPTY"]*(8-len(names))):
+        top=y+26+22*row
+        glyphs(frame, str(row+1), x+8, top, 1, MINT)
+        glyphs(frame, name, x+20, top, 1, TEXT)
+        if name!="EMPTY":
+            glyphs(frame, str(row+1), x+38, top+9, 1, TEXT)
+            hint = "RENAME FILE" if title=="RENAME FILES" else ("TOO LARGE" if row==2 else "OPEN NOTE")
+            glyphs(frame, hint, x+112, top+9, 1, MINT)
+
+
+def check_name_dialog(frame, title, typed, status, chosen=None):
+    w,h,_=frame
+    x,y=w//4+26,h//4
+    glyphs(frame,title,x+8,y+8,2,MINT)
+    if chosen:
+        name,identity=chosen
+        glyphs(frame,name,x+8,y+32,1,TEXT)
+        glyphs(frame,"ID",x+8,y+43,1,MINT)
+        glyphs(frame,str(identity),x+26,y+43,1,TEXT)
+    glyphs(frame,typed.ljust(32),x+8,y+61,1,TEXT)
+    glyphs(frame,status.ljust(20),x+8,y+78,1,MINT)
+    glyphs(frame,"ENTER CONFIRM  ESC CANCEL",x+8,y+107,1,TEXT)
+
+
+def management(mode,key,capture,output,cmd):
+    def letters(value):
+        for ch in value.lower():
+            key(ch,"name edited")
+    def dialog(name,title,typed,status,chosen=None):
+        capture(name,lambda frame: check_name_dialog(frame,title,typed,status,chosen))
+    def browse(name,title,names):
+        capture(name,lambda frame: management_browser(frame,title,names))
+    names=["Alpha","Beta","Archive"]
+    if mode=="management-first":
+        # Explicit blank and cancelled creates cannot allocate an identity.
+        key("f8","create dialog opened")
+        dialog("new-empty","NEW NOTE","","TYPE A NAME")
+        key("ret","name refused")
+        dialog("new-blank-refused","NEW NOTE","","NAME REQUIRED")
+        letters("CANCEL")
+        dialog("new-cancel","NEW NOTE","CANCEL","ENTER TO CONFIRM")
+        key("esc","name cancelled")
+        # A cancelled rename carries exact source ID but does not publish.
+        key("f6","rename browser opened")
+        browse("rename-browser","RENAME FILES",names)
+        key("2","rename dialog opened")
+        dialog("rename-beta","RENAME FILE","","TYPE A NAME",("Beta",2))
+        letters("CANCEL")
+        key("esc","name cancelled")
+        # Real keyboard entry, backspace, confirm, native Open of new ID 4.
+        key("f8","create dialog opened")
+        letters("PROJECTX")
+        key("backspace","name edited")
+        dialog("new-confirm","NEW NOTE","PROJECT","ENTER TO CONFIRM")
+        key("ret","native note opened")
+        capture("created-empty",lambda f: check_note(f,"PROJECT","","LOADED FROM DISK"))
+        for ch in "hello":
+            key(ch,"native edit")
+        key("f2","saved")
+        capture("created-saved",lambda f: check_note(f,"PROJECT","HELLO","SAVED TO DISK"))
+        key("esc","note closed")
+        # Same name must not overwrite. Modal remains for correction.
+        key("f8","create dialog opened")
+        letters("PROJECT")
+        key("ret","name refused")
+        dialog("duplicate-create","NEW NOTE","PROJECT","NAME EXISTS")
+        key("esc","name cancelled")
+        names.append("PROJECT")
+        key("f6","rename browser opened")
+        browse("rename-project-browser","RENAME FILES",names)
+        key("4","rename dialog opened")
+        letters("PROJECT2")
+        dialog("rename-project-confirm","RENAME FILE","PROJECT2","ENTER TO CONFIRM",("PROJECT",4))
+        key("ret","file renamed")
+        names[-1]="PROJECT2"
+        # A same-name confirmation is explicitly a no-op.
+        key("f6","rename browser opened")
+        key("4","rename dialog opened")
+        letters("PROJECT2")
+        key("ret","unchanged name")
+    else:
+        names.append("PROJECT2")
+        # Duplicate rename must preserve both source identity and data.
+        key("f6","rename browser opened")
+        browse("restart-rename-browser","RENAME FILES",names)
+        key("1","rename dialog opened")
+        letters("PROJECT2")
+        key("ret","name refused")
+        dialog("restart-duplicate-rename","RENAME FILE","PROJECT2","NAME EXISTS",("Alpha",1))
+        key("esc","name cancelled")
+    key("f7","browser opened")
+    browse("managed-files","SAVED FILES",names)
+    key("4","native note opened")
+    capture("managed-open",lambda f: check_note(f,"PROJECT2","HELLO","LOADED FROM DISK"))
+    key("x","native edit")
+    # F6 cannot rewrite metadata or discard a live draft.
+    key("f6","browse refused active note")
+    capture("rename-active-refused",lambda f: check_note(f,"PROJECT2","HELLOX","CLOSE NOTE FIRST"))
+    key("f3","reloaded")
+    capture("managed-reloaded",lambda f: check_note(f,"PROJECT2","HELLO","LOADED FROM DISK"))
+    key("esc","note closed")
+    data=output()
+    expected=2 if mode=="management-first" else 1
+    assert data.count("SORVETH NOTE SESSION: created")==expected
+    assert data.count("SORVETH NOTE SESSION: retired")==expected
+    assert data.count(MARK+"native root reclaimed")==expected
+    assert data.count("SORVETH NOTE SERVICE: save authorized")==int(mode=="management-first")
+    assert data.count(MARK+"file created")==int(mode=="management-first")
+    assert data.count(MARK+"file renamed")==int(mode=="management-first")
+    cmd("quit")
 
 
 def main(folder, mode):
@@ -97,6 +215,9 @@ def main(folder, mode):
             cmd("qmp_capabilities")
             wait("SORVETH SPACE PROBE: ready")
             wait(MARK+"volume ready")
+            if mode.startswith("management-"):
+                management(mode,key,capture,output,cmd)
+                return
             key("f7", "browser opened")
             w,h,_ = capture("catalog-browser", check_browser)
             key("8", "empty row refused")
