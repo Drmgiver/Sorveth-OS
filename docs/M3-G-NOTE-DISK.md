@@ -89,3 +89,23 @@ cancel, keyboard/pointer selection, dirty-draft refusal, saved-row and
 wrong-device refusal, orphaned metadata, one exact first-generation
 write and separate reboot, with full-disk verification. Capacity
 remains two fixed identities; no general-purpose filesystem yet.
+
+### M3-W: four distinct persistent note identities
+
+The bounded fixture now recognizes four document identities and expands both
+trusted pickers to four rows. F1/F5/F9/F10 select the respective identity,
+or use a matched mouse press/release. F7 still opens committed documents;
+F8 only opens genuinely blank body/name pairs. A full picker cannot replace
+existing notes, including those with empty saved bodies. All storage requests
+retain the same scoped single-use permit and validation of the exact identity.
+
+The original first two content pairs at sectors 0–3 and name pairs at sectors
+4–7 remain byte-compatible. Third/fourth content pairs use sectors 8–11;
+their name pairs use 12–15. All 16 reserved sectors are disjoint, with unique
+magic for each body and metadata identity. No operation accepts arbitrary
+client LBAs. The host tests reject every foreign identity combination.
+The independent guest acceptance adds both documents to an existing fixture,
+checks names and distinct contents, rejects occupied slots, verifies every
+byte against exact CRC-bearing records, then reopens all four after a fresh
+boot with no disk changes. This remains a bounded QEMU fixture, not a
+general filesystem.

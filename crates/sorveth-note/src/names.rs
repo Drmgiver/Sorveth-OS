@@ -11,6 +11,8 @@ fn magic(id: DocumentId) -> [u8; 8] {
     match id {
         DocumentId::First => FIRST_MAGIC,
         DocumentId::Second => SECOND_MAGIC,
+        DocumentId::Third => *b"SVNAM3\r\n",
+        DocumentId::Fourth => *b"SVNAM4\r\n",
     }
 }
 
@@ -22,6 +24,8 @@ pub fn sector(id: DocumentId, index: usize) -> Option<usize> {
     Some(match id {
         DocumentId::First => 4 + index,
         DocumentId::Second => 6 + index,
+        DocumentId::Third => 12 + index,
+        DocumentId::Fourth => 14 + index,
     })
 }
 
@@ -61,6 +65,8 @@ impl Name {
         Self::new(match id {
             DocumentId::First => "LOCAL NOTE 1",
             DocumentId::Second => "LOCAL NOTE 2",
+            DocumentId::Third => "LOCAL NOTE 3",
+            DocumentId::Fourth => "LOCAL NOTE 4",
         })
         .expect("valid fallback")
     }

@@ -35,7 +35,7 @@ enum Action {
     #[cfg(feature = "qemu-note-editor")]
     BrowseNotes,
     #[cfg(feature = "qemu-note-editor")]
-    BrowseFirst,
+    BrowseRow(usize),
     #[cfg(feature = "qemu-note-editor")]
     BrowseNew,
     #[cfg(feature = "qemu-note-editor")]
@@ -122,14 +122,14 @@ pub(crate) enum BrowseEntry {
 
 #[cfg(feature = "qemu-note-editor")]
 struct NoteBrowser {
-    entries: [BrowseEntry; 2],
+    entries: [BrowseEntry; DocumentId::ALL.len()],
     pressed_row: Option<usize>,
     creating: bool,
 }
 
 #[cfg(feature = "qemu-note-editor")]
 impl NoteBrowser {
-    fn new(entries: [BrowseEntry; 2]) -> Self {
+    fn new(entries: [BrowseEntry; DocumentId::ALL.len()]) -> Self {
         Self {
             entries,
             pressed_row: None,
@@ -137,26 +137,29 @@ impl NoteBrowser {
         }
     }
 
-    fn for_creation(entries: [BrowseEntry; 2]) -> Self {
+    fn for_creation(entries: [BrowseEntry; DocumentId::ALL.len()]) -> Self {
         Self {
             creating: true,
             ..Self::new(entries)
         }
     }
 
-    // Match the drawn modal. Row two is the cancellation button.
+    // Match the drawn modal; the entry count is also the cancel index.
     fn hit(x: u32, y: u32, width: u32, height: u32) -> Option<usize> {
         let left = width / 4 + 26;
         let top = height / 4;
         if !(left + 2..left + width / 2 - 2).contains(&x) {
             return None;
         }
-        match y.checked_sub(top)? {
-            32..=71 => Some(0),
-            73..=112 => Some(1),
-            119..=139 => Some(2),
-            _ => None,
+        let y = y.checked_sub(top)?;
+        let count = DocumentId::ALL.len();
+        let footer = 37 + count as u32 * 41;
+        if (footer..=footer + 20).contains(&y) {
+            return Some(count);
         }
+        let delta = y.checked_sub(32)?;
+        let row = (delta / 41) as usize;
+        (row < count && delta % 41 < 40).then_some(row)
     }
 
     // Activate only on a matched press/release, never a held button
@@ -170,9 +173,8 @@ impl NoteBrowser {
             let armed = self.pressed_row.take();
             if was_pressed && armed == row {
                 return match armed {
-                    Some(0) => Some(Action::BrowseFirst),
-                    Some(1) => Some(Action::OpenNote(DocumentId::Second)),
-                    Some(2) => Some(Action::CloseFocused),
+                    Some(row) if row < DocumentId::ALL.len() => Some(Action::BrowseRow(row)),
+                    Some(row) if row == DocumentId::ALL.len() => Some(Action::CloseFocused),
                     _ => None,
                 };
             }
@@ -183,9 +185,7 @@ impl NoteBrowser {
     fn select(&self, row: usize) -> Option<Action> {
         match (self.creating, self.entries.get(row)?) {
             (false, BrowseEntry::Saved(label)) => Some(Action::OpenNote(label.id)),
-            (true, BrowseEntry::Empty) => Some(Action::CreateNote(
-                [DocumentId::First, DocumentId::Second][row],
-            )),
+            (true, BrowseEntry::Empty) => Some(Action::CreateNote(DocumentId::ALL[row])),
             _ => None,
         }
     }
@@ -337,7 +337,7 @@ impl Scene {
             | Action::NoteRename
             | Action::RenameConfirm
             | Action::BrowseNotes
-            | Action::BrowseFirst
+            | Action::BrowseRow(_)
             | Action::BrowseNew
             | Action::CreateNote(_) => {}
         }
@@ -543,8 +543,9 @@ impl Scene {
         if let Some(browser) = &self.browser {
             let x = width / 4 + 26;
             let y = height / 4;
-            surface.rect(x, y, width / 2, 142, FOCUSED);
-            surface.rect(x + 2, y + 2, width / 2 - 4, 138, INK);
+            let height = 60 + DocumentId::ALL.len() as u32 * 41;
+            surface.rect(x, y, width / 2, height, FOCUSED);
+            surface.rect(x + 2, y + 2, width / 2 - 4, height - 4, INK);
             surface.text(
                 x + 12,
                 y + 12,
@@ -574,7 +575,7 @@ impl Scene {
                 surface.text(
                     x + 12,
                     top + 17,
-                    if row == 0 { "F1 FIRST" } else { "F5 SECOND" },
+                    ["F1 FIRST", "F5 SECOND", "F9 THIRD", "F10 FOURTH"][row],
                     1,
                     FOCUSED,
                 );
@@ -587,7 +588,13 @@ impl Scene {
                 };
                 surface.text(x + 220, top + 17, hint, 1, FOCUSED);
             }
-            surface.text(x + 12, y + 122, "ESC CANCEL OR CLICK HERE", 1, TEXT);
+            surface.text(
+                x + 12,
+                y + 40 + 41 * DocumentId::ALL.len() as u32,
+                "ESC CANCEL OR CLICK HERE",
+                1,
+                TEXT,
+            );
         }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
@@ -701,8 +708,17 @@ impl Keyboard {
             return Some(Action::BrowseNew);
         }
         #[cfg(feature = "qemu-note-editor")]
-        if self.browsing && byte == if self.translated { 0x3b } else { 0x05 } {
-            return Some(Action::BrowseFirst);
+        if self.browsing {
+            let row = match (self.translated, byte) {
+                (true, 0x3b) | (false, 0x05) => Some(0),
+                (true, 0x3f) | (false, 0x03) => Some(1),
+                (true, 0x43) | (false, 0x01) => Some(2),
+                (true, 0x44) | (false, 0x09) => Some(3),
+                _ => None,
+            };
+            if let Some(row) = row {
+                return Some(Action::BrowseRow(row));
+            }
         }
         #[cfg(feature = "qemu-note-editor")]
         if byte == if self.translated { 0x3f } else { 0x03 } {
@@ -929,8 +945,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                 // Opening follows the existing per-document session path.
                 let action = if let Some(browser) = &scene.browser {
                     let row = match action {
-                        Action::BrowseFirst => Some(0),
-                        Action::OpenNote(DocumentId::Second) => Some(1),
+                        Action::BrowseRow(row) => Some(row),
                         Action::CloseFocused => {
                             scene.browser = None;
                             crate::serial::write_line("SORVETH NOTE BROWSER: cancelled");
@@ -962,7 +977,7 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                         scene.drag = None;
                         crate::serial::write_line("SORVETH NOTE BROWSER: opened");
                     }
-                    Action::BrowseNotes | Action::BrowseFirst | Action::BrowseNew => {}
+                    Action::BrowseNotes | Action::BrowseRow(_) | Action::BrowseNew => {}
                     Action::NoteRename if scene.note_focused() => {
                         scene.rename = RenameDialog::start(scene.note.as_ref().unwrap());
                         scene.drag = None;
@@ -1019,6 +1034,10 @@ pub(crate) fn run(fb: &sorveth_abi::FramebufferInfo, board: ClientFrame) -> ! {
                                         DocumentId::First => "SORVETH NOTE EDITOR: selected first",
                                         DocumentId::Second => {
                                             "SORVETH NOTE EDITOR: selected second"
+                                        }
+                                        DocumentId::Third => "SORVETH NOTE EDITOR: selected third",
+                                        DocumentId::Fourth => {
+                                            "SORVETH NOTE EDITOR: selected fourth"
                                         }
                                     });
                                     crate::serial::write_line(if restored {
@@ -1500,29 +1519,62 @@ mod tests {
                 state: names::NameState::Named,
             })
         };
-        let browser = NoteBrowser::new([label(DocumentId::First), label(DocumentId::Second)]);
+        let browser = NoteBrowser::new([
+            label(DocumentId::First),
+            label(DocumentId::Second),
+            label(DocumentId::Third),
+            label(DocumentId::Fourth),
+        ]);
         assert_eq!(browser.select(0), Some(Action::OpenNote(DocumentId::First)));
         assert_eq!(
             browser.select(1),
             Some(Action::OpenNote(DocumentId::Second))
         );
-        assert_eq!(browser.select(2), None);
-        let blocked = NoteBrowser::new([BrowseEntry::Empty, BrowseEntry::Refused]);
+        assert_eq!(browser.select(2), Some(Action::OpenNote(DocumentId::Third)));
+        assert_eq!(
+            browser.select(3),
+            Some(Action::OpenNote(DocumentId::Fourth))
+        );
+        assert_eq!(browser.select(4), None);
+        let blocked = NoteBrowser::new([
+            BrowseEntry::Empty,
+            BrowseEntry::Refused,
+            BrowseEntry::Empty,
+            BrowseEntry::Refused,
+        ]);
         assert_eq!(blocked.select(0), None);
         assert_eq!(blocked.select(1), None);
-        let create = NoteBrowser::for_creation([BrowseEntry::Empty, BrowseEntry::Refused]);
+        let create = NoteBrowser::for_creation([
+            BrowseEntry::Empty,
+            BrowseEntry::Refused,
+            BrowseEntry::Empty,
+            BrowseEntry::Refused,
+        ]);
         assert_eq!(
             create.select(0),
             Some(Action::CreateNote(DocumentId::First))
         );
         assert_eq!(create.select(1), None);
-        let create = NoteBrowser::for_creation([label(DocumentId::First), BrowseEntry::Empty]);
+        let create = NoteBrowser::for_creation([
+            label(DocumentId::First),
+            BrowseEntry::Empty,
+            BrowseEntry::Empty,
+            BrowseEntry::Empty,
+        ]);
         assert_eq!(create.select(0), None);
         assert_eq!(
             create.select(1),
             Some(Action::CreateNote(DocumentId::Second))
         );
-        assert_eq!(create.select(2), None);
+        assert_eq!(
+            create.select(2),
+            Some(Action::CreateNote(DocumentId::Third))
+        );
+        assert_eq!(
+            create.select(3),
+            Some(Action::CreateNote(DocumentId::Fourth))
+        );
+        assert_eq!(create.select(4), None);
         let mut scene = Scene::default();
         scene.browser = Some(browser);
         let _ = scene.pointer_event(
@@ -1548,10 +1600,15 @@ mod tests {
             );
             assert_eq!(keyboard.feed(f1), None);
             keyboard.browsing = true;
-            assert_eq!(keyboard.feed(f1), Some(Action::BrowseFirst));
+            assert_eq!(keyboard.feed(f1), Some(Action::BrowseRow(0)));
+            assert_eq!(keyboard.feed(f5), Some(Action::BrowseRow(1)));
             assert_eq!(
-                keyboard.feed(f5),
-                Some(Action::OpenNote(DocumentId::Second))
+                keyboard.feed(if translated { 0x43 } else { 0x01 }),
+                Some(Action::BrowseRow(2))
+            );
+            assert_eq!(
+                keyboard.feed(if translated { 0x44 } else { 0x09 }),
+                Some(Action::BrowseRow(3))
             );
             if !translated {
                 assert_eq!(keyboard.feed(0xf0), None);
@@ -1599,7 +1656,12 @@ mod tests {
     #[test]
     fn browser_pointer_requires_matching_press_release_and_never_drags_window() {
         let mut scene = Scene::default();
-        scene.browser = Some(NoteBrowser::new([BrowseEntry::Empty, BrowseEntry::Refused]));
+        scene.browser = Some(NoteBrowser::new([
+            BrowseEntry::Empty,
+            BrowseEntry::Refused,
+            BrowseEntry::Empty,
+            BrowseEntry::Refused,
+        ]));
         let mut event = |dx, dy, left| scene.pointer_event(PointerEvent { dx, dy, left }, 800, 600);
         // Pointer starts at (200,0). The modal begins at (226,150).
         assert_eq!(event(120, 194, false), None);
@@ -1607,16 +1669,13 @@ mod tests {
         assert_eq!(event(0, 41, true), None); // drag across rows cancels
         assert_eq!(event(0, 0, false), None);
         assert_eq!(event(0, 0, true), None);
-        assert_eq!(
-            event(0, 0, false),
-            Some(Action::OpenNote(DocumentId::Second))
-        );
+        assert_eq!(event(0, 0, false), Some(Action::BrowseRow(1)));
         assert_eq!(event(0, -41, false), None);
         assert_eq!(event(0, 0, true), None);
-        assert_eq!(event(0, 0, false), Some(Action::BrowseFirst));
+        assert_eq!(event(0, 0, false), Some(Action::BrowseRow(0)));
         assert_eq!(event(-120, 0, false), None); // outside modal
         assert_eq!(event(0, 0, true), None);
-        assert_eq!(event(120, 84, true), None); // enter while held
+        assert_eq!(event(120, 166, true), None); // enter while held
         assert_eq!(event(0, 0, false), None);
         assert_eq!(event(0, 0, true), None);
         assert_eq!(event(0, 0, false), Some(Action::CloseFocused));

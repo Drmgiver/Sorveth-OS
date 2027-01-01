@@ -39,7 +39,7 @@ cleanup() {
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
     mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor"
-    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign rename-first rename-second rename-restart rename-invalid rename-foreign browse-saved browse-invalid browse-foreign browse-empty browse-wrong create-cancel create-save create-restart create-wrong create-orphan; do
+    for run in first restart control wrong multi multi-restart revise-first revise-second revisions-restart names-write names-restart names-wrong names-invalid names-foreign named-restart named-invalid named-foreign rename-first rename-second rename-restart rename-invalid rename-foreign browse-saved browse-invalid browse-foreign browse-empty browse-wrong create-cancel create-save create-restart create-wrong create-orphan expand-save expand-restart; do
       [[ -d "$TMP/$run" ]] || continue
       mkdir -p "$SORVETH_QEMU_ARTIFACT_DIR/note-editor/$run"
       find "$TMP/$run" -maxdepth 1 -type f \( -name '*.log' -o -name '*.png' -o -name '*.ppm' \) \
@@ -305,3 +305,27 @@ sha256sum "$TMP/create-native.img" > "$TMP/create-native.sha"
 boot create-restart "$TMP/create-native.img" SVNOTE-VM-DATA-ONLY
 sha256sum -c "$TMP/create-native.sha"
 echo "Native explicit new-note selection, protected existing records and fresh boot passed"
+
+# Additional identities occupy formerly unused, disjoint sectors, without
+# changing legacy content or authoritative metadata. Verify the entire image.
+cp "$TMP/rename-native.img" "$TMP/expanded.img"
+boot expand-save "$TMP/expanded.img" SVNOTE-VM-DATA-ONLY
+python3 - "$TMP/rename-native.img" "$TMP/expanded.img" <<'PYVERIFY'
+import pathlib, struct, sys, zlib
+before, after = [pathlib.Path(p).read_bytes() for p in sys.argv[1:3]]
+assert len(before)==len(after)==2*1024*1024 and not any(before[4096:])
+expected=bytearray(before)
+for index,magic,payload in [(8,b"SVNOT3\r\n",b"NOTE 3"),(10,b"SVNOT4\r\n",b"NOTE 4"),
+                            (12,b"SVNAM3\r\n",b"THIRD NOTE"),(14,b"SVNAM4\r\n",b"FOURTH NOTE")]:
+    record=bytearray(512)
+    record[:8]=magic
+    struct.pack_into("<HHII",record,8,1,len(payload),1,0)
+    record[20:20+len(payload)]=payload
+    struct.pack_into("<I",record,16,zlib.crc32(record))
+    expected[index*512:(index+1)*512]=record
+assert after==expected
+PYVERIFY
+sha256sum "$TMP/expanded.img" > "$TMP/expanded.sha"
+boot expand-restart "$TMP/expanded.img" SVNOTE-VM-DATA-ONLY
+sha256sum -c "$TMP/expanded.sha"
+echo "Four native note identities, isolated data and names, fresh boot verified"

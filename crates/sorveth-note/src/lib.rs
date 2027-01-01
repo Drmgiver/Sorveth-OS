@@ -19,17 +19,23 @@ const VERSION: u16 = 1;
 pub enum DocumentId {
     First,
     Second,
+    Third,
+    Fourth,
 }
 
 impl DocumentId {
+    pub const ALL: [Self; 4] = [Self::First, Self::Second, Self::Third, Self::Fourth];
+
     const fn magic(self) -> [u8; 8] {
         match self {
             Self::First => MAGIC,
             Self::Second => SECOND_MAGIC,
+            Self::Third => *b"SVNOT3\r\n",
+            Self::Fourth => *b"SVNOT4\r\n",
         }
     }
 
-    /// Map a pair-local index to one of four reserved sectors.
+    /// Map a pair-local index to a reserved sector, preserving the original two pairs.
     pub const fn sector(self, index: usize) -> Option<usize> {
         if index >= 2 {
             return None;
@@ -37,6 +43,8 @@ impl DocumentId {
         Some(match self {
             Self::First => index,
             Self::Second => 2 + index,
+            Self::Third => 8 + index,
+            Self::Fourth => 10 + index,
         })
     }
 }
@@ -188,6 +196,67 @@ mod tests {
         let plan = plan_save(slots, text).unwrap();
         slots[plan.index] = plan.bytes;
         plan.index
+    }
+
+    #[test]
+    fn expanded_pairs_are_disjoint_and_reject_other_identities() {
+        let mut disk = [[0; SLOT_SIZE]; 16];
+        let mut used = [false; 16];
+        for id in DocumentId::ALL {
+            for index in 0..2 {
+                for sector in [id.sector(index).unwrap(), names::sector(id, index).unwrap()] {
+                    assert!(!used[sector]);
+                    used[sector] = true;
+                }
+            }
+            assert_eq!(id.sector(2), None);
+            assert_eq!(names::sector(id, 2), None);
+            let pair = [[0; SLOT_SIZE]; 2];
+            let body = plan_document_save(id, &pair, names::Name::fallback(id).as_str()).unwrap();
+            let title = names::plan_save(id, &pair, names::Name::new("CUSTOM").unwrap())
+                .unwrap()
+                .unwrap();
+            disk[id.sector(body.index).unwrap()] = body.bytes;
+            disk[names::sector(id, title.index).unwrap()] = title.bytes;
+        }
+        assert!(used.into_iter().all(|bit| bit));
+        for source in DocumentId::ALL {
+            let body = [
+                disk[source.sector(0).unwrap()],
+                disk[source.sector(1).unwrap()],
+            ];
+            let metadata = [
+                disk[names::sector(source, 0).unwrap()],
+                disk[names::sector(source, 1).unwrap()],
+            ];
+            for target in DocumentId::ALL {
+                if source == target {
+                    assert_eq!(
+                        open_document(target, &body).unwrap().unwrap().text,
+                        names::Name::fallback(target).as_str()
+                    );
+                    assert_eq!(
+                        names::open(target, &metadata)
+                            .unwrap()
+                            .unwrap()
+                            .name
+                            .as_str(),
+                        "CUSTOM"
+                    );
+                } else {
+                    assert_eq!(open_document(target, &body), Err(Error::Incompatible));
+                    assert_eq!(names::open(target, &metadata), Err(Error::Incompatible));
+                    assert_eq!(
+                        plan_document_save(target, &body, "bad"),
+                        Err(Error::Incompatible)
+                    );
+                    assert_eq!(
+                        names::plan_save(target, &metadata, names::Name::new("BAD").unwrap()),
+                        Err(Error::Incompatible)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

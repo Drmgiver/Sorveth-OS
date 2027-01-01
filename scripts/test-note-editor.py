@@ -21,7 +21,7 @@ GLYPHS={
     "D":[30,17,17,17,17,17,30],"G":[14,17,16,23,17,17,15],
     "H":[17,17,17,31,17,17,17],"S":[15,16,16,14,1,1,30],
     "U":[17,17,17,17,17,17,14],"V":[17,17,17,17,17,10,4],
-    "X":[17,17,10,4,10,17,17],"P":[30,17,17,30,16,16,16],"Y":[17,17,10,4,4,4,4],"B":[30,17,17,30,17,17,30],"F":[31,16,16,30,16,16,16],"3":[30,1,1,14,1,1,30]," ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],
+    "X":[17,17,10,4,10,17,17],"P":[30,17,17,30,16,16,16],"Y":[17,17,10,4,4,4,4],"B":[30,17,17,30,17,17,30],"F":[31,16,16,30,16,16,16],"3":[30,1,1,14,1,1,30]," ":[0]*7,"2":[14,17,1,2,4,8,31],"7":[31,1,2,4,8,8,8],"4":[2,6,10,18,31,2,2],
 }
 def check_text(path,expected):
     w,h,data=space.read_ppm(path)
@@ -80,6 +80,12 @@ def check_browser(path,labels,states,title=None):
                         for dx in range(2):
                             at=((y+r*2+dy)*w+x+i*12+col*2+dx)*3
                             assert int.from_bytes(data[at:at+3],"big")==color,(title,i,ch,r,col)
+    if len(labels)==2:
+        extra=("UNAVAILABLE",)*2 if all(x=="UNAVAILABLE" for x in labels) else ("EMPTY SLOT",)*2
+        extra_states=("STORAGE REFUSED",)*2 if extra[0]=="UNAVAILABLE" else ("NOT SAVED",)*2
+        labels=tuple(labels)+extra
+        states=tuple(states)+extra_states
+    assert len(labels)==len(states)==4
     for row,label in enumerate(labels):
         x,y=w//4+38,h//4+35+row*41
         for i,ch in enumerate(label.ljust(18)):
@@ -128,6 +134,95 @@ def main(folder,mode):
                 space.save_png(path,folder/(name+".png"))
             cmd("qmp_capabilities")
             wait("SORVETH SPACE PROBE: ready")
+            if mode.startswith("expand-"):
+                opened="SORVETH NOTE BROWSER: opened"
+                refused="SORVETH NOTE BROWSER: selection refused"
+                close="SORVETH SPACE PROBE: studio resources"
+                blank="SORVETH NOTE EDITOR: blank"
+                edit="SORVETH NOTE CLIENT: linked edit accepted"
+                recovered="SORVETH NOTE EDITOR: recovered"
+                def listing(name,labels,states,title):
+                    path=folder/(name+".ppm")
+                    cmd("screendump",{"filename":str(path)})
+                    check_browser(path,labels,states,title)
+                    space.save_png(path,folder/(name+".png"))
+                first_two=("ACTIVE NOTES","LOCAL DATA")
+                if mode=="expand-save":
+                    key("f8",opened)
+                    listing("four-slots",first_two+("EMPTY SLOT","EMPTY SLOT"),
+                            ("SAVED","SAVED","NOT SAVED","NOT SAVED"),"NEW NOTE")
+                    key("f1",refused);key("f5",refused)
+                    key("f9",blank)
+                    capture("third-blank","",status="NEW NOTE",identity=3)
+                    for ch in "NOTE 3":key("spc" if ch==" " else ch.lower(),edit)
+                    key("f2","SORVETH NOTE EDITOR: saved and verified")
+                    key("f6","SORVETH NOTE RENAME: dialog opened")
+                    for ch in "THIRD NOTE":key("spc" if ch==" " else ch.lower())
+                    key("ret","SORVETH NOTE RENAME: saved and verified")
+                    capture("third-saved","NOTE 3","NAME SAVED",3,"THIRD NOTE")
+                    key("esc",close)
+                    key("f8",opened)
+                    listing("third-occupied",first_two+("THIRD NOTE","EMPTY SLOT"),
+                            ("SAVED","SAVED","SAVED","NOT SAVED"),"NEW NOTE")
+                    key("f9",refused);key("f10",blank)
+                    capture("fourth-blank","",status="NEW NOTE",identity=4)
+                    for ch in "NOTE 4":key("spc" if ch==" " else ch.lower(),edit)
+                    key("f2","SORVETH NOTE EDITOR: saved and verified")
+                    key("f6","SORVETH NOTE RENAME: dialog opened")
+                    for ch in "FOURTH NOTE":key("spc" if ch==" " else ch.lower())
+                    key("ret","SORVETH NOTE RENAME: saved and verified")
+                    capture("fourth-saved","NOTE 4","NAME SAVED",4,"FOURTH NOTE")
+                    key("esc",close)
+                    key("f8",opened)
+                    listing("all-occupied",first_two+("THIRD NOTE","FOURTH NOTE"),
+                            ("SAVED",)*4,"NEW NOTE")
+                    key("f10",refused);key("esc","SORVETH NOTE BROWSER: cancelled")
+                    opens=saves=creates=2
+                elif mode=="expand-restart":
+                    for row,(identity,hotkey,label,body) in enumerate((
+                        (1,"f1","ACTIVE NOTES","NOTE 27A"),
+                        (2,"f5","LOCAL DATA","NOTE 2D"),
+                        (3,"f9","THIRD NOTE","NOTE 3"),
+                        (4,"f10","FOURTH NOTE","NOTE 4"))):
+                        key("f7",opened)
+                        listing(f"saved-list-{identity}",first_two+("THIRD NOTE","FOURTH NOTE"),
+                                ("SAVED",)*4,"SAVED NOTES")
+                        if identity==4:
+                            # Native pointer selects the fourth row; first
+                            # three entries exercised independent keyboard paths.
+                            w,h,_=space.read_ppm(folder/f"saved-list-{identity}.ppm")
+                            px,py=w//4,0
+                            while (px,py)!=(w*3//4-20,h//4+167):
+                                dx=max(-80,min(80,w*3//4-20-px));dy=max(-80,min(80,h//4+167-py))
+                                offset=len(log.read_text(errors="replace"))
+                                cmd("input-send-event",{"events":[{"type":"rel","data":{"axis":a,"value":v}}
+                                    for a,v in (("x",dx),("y",dy)) if v]})
+                                wait("SORVETH SPACE PROBE: pointer move",offset)
+                                px+=dx;py+=dy
+                            for down in (True,False):
+                                offset=len(log.read_text(errors="replace"))
+                                cmd("input-send-event",{"events":[{"type":"btn","data":{"button":"left","down":down}}]})
+                                wait("SORVETH SPACE PROBE: pointer "+("press" if down else "release"),offset)
+                            wait(recovered,offset);time.sleep(.20)
+                        else:
+                            key(hotkey,recovered)
+                        capture(f"recovered-{identity}",body,"LOADED FROM DISK",identity,label)
+                        key("esc",close)
+                    opens=4;saves=creates=0
+                else:
+                    raise AssertionError(mode)
+                markers=log.read_text(errors="replace")
+                assert markers.count("SORVETH NOTE SERVICE: open authorized")==opens
+                assert markers.count("SORVETH NOTE SERVICE: save authorized")==saves
+                assert markers.count("SORVETH NOTE SERVICE: reload authorized")==0
+                assert markers.count("SORVETH NOTE CREATE: blank draft opened")==creates
+                assert markers.count("SORVETH NOTE RENAME: saved and verified")==creates
+                assert markers.count(edit)==12*int(mode=="expand-save")
+                assert re.findall(r"SORVETH NOTE SESSION: (created|retired)",markers)==["created","retired"]*opens
+                expected=["third","fourth"] if mode=="expand-save" else ["first","second","third","fourth"]
+                assert re.findall(r"SORVETH NOTE EDITOR: selected (\w+)",markers)==expected
+                cmd("quit")
+                return
             if mode.startswith("create-"):
                 opened="SORVETH NOTE BROWSER: opened"
                 refused="SORVETH NOTE BROWSER: selection refused"
@@ -254,7 +349,7 @@ def main(folder,mode):
                             "press" if down else "release")
                 # Stay away from the independently sampled text pixels.
                 def row(row):
-                    move_to(w*3//4-20,h//4+(44,85,128)[row])
+                    move_to(w*3//4-20,h//4+(44,85,126,167,210)[row])
                 def click_row(index,mark):
                     row(index)
                     offset=len(log.read_text(errors="replace"))
@@ -266,7 +361,7 @@ def main(folder,mode):
                     if mode=="browse-wrong":
                         key("esc",cancel)
                     else:
-                        click_row(2,cancel)
+                        click_row(4,cancel)
                     opens=0
                 else:
                     if mode=="browse-saved":
@@ -287,7 +382,7 @@ def main(folder,mode):
                         key("f7",opened)
                         browser_capture("dirty-listing",labels)
                         key("f2");key("f4");key("n")
-                        click_row(2,cancel)
+                        click_row(4,cancel)
                         capture("draft-unchanged","NOTE 2DX","UNSAVED",2,labels[1])
                         key("f7",opened)
                         click_row(0,"SORVETH NOTE EDITOR: document switch refused")
