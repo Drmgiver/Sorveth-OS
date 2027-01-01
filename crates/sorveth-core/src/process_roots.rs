@@ -4063,17 +4063,17 @@ pub(crate) unsafe fn run_space_board(previous: Option<u8>) -> Option<crate::spac
     crate::space::ClientFrame::parse(output[..132].try_into().ok()?, output[132])
 }
 
-/// One Notes window keeps one address space with an app-private draft and counter.
+/// One isolated linked Notes client, with an app-private draft and counter.
+/// No disk identity or authority is passed to the client mailbox.
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
-pub(crate) struct NoteSession {
-    document: sorveth_note::DocumentId,
+pub(crate) struct NoteClient {
     image: LinkedImage,
     completed: u64,
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
-impl NoteSession {
-    pub(crate) fn start(document: sorveth_note::DocumentId) -> Option<Self> {
+impl NoteClient {
+    pub(crate) fn start() -> Option<Self> {
         let image = load_linked_image(
             include_bytes!(concat!(env!("OUT_DIR"), "/space-note.elf")),
             Some((&[0; 76], 76)),
@@ -4081,7 +4081,6 @@ impl NoteSession {
         )?;
         crate::serial::write_line("SORVETH NOTE SESSION: created");
         Some(Self {
-            document,
             image,
             completed: 0,
         })
@@ -4093,12 +4092,9 @@ impl NoteSession {
         Some(())
     }
 
-    pub(crate) fn load_draft(&mut self, doc: &crate::note_editor::Document) -> Result<(), ()> {
-        if doc.id() != self.document {
-            return Err(());
-        }
-        let frame = self.dispatch(&doc.load_mailbox()).ok_or(())?;
-        if !doc.accepts_load(&frame) {
+    pub(crate) fn load_draft(&mut self, draft: &crate::note_editor::Draft) -> Result<(), ()> {
+        let frame = self.dispatch(&draft.load_mailbox()).ok_or(())?;
+        if !draft.accepts_load(&frame) {
             return Err(());
         }
         crate::serial::write_line("SORVETH NOTE CLIENT: draft loaded");
@@ -4140,6 +4136,57 @@ impl NoteSession {
         crate::serial::write_line("");
         Some(output)
     }
+
+    /// A synchronous client acknowledgment of the exact kernel-selected
+    /// storage action. Neither a file identity nor rights appear in the reply.
+    pub(crate) fn request(&mut self, intent: crate::note_editor::StorageIntent) -> Result<(), ()> {
+        let output = self.dispatch(&intent.mailbox()).ok_or_else(|| {
+            crate::serial::write_line("FATAL: linked Notes storage request did not finish cleanly");
+            crate::halt_forever()
+        })?;
+        if !intent.accepts(&output) {
+            return Err(());
+        }
+        crate::serial::write_line(match intent {
+            crate::note_editor::StorageIntent::Open => "SORVETH NOTE SERVICE: open authorized",
+            crate::note_editor::StorageIntent::Save => "SORVETH NOTE SERVICE: save authorized",
+            crate::note_editor::StorageIntent::Reload => "SORVETH NOTE SERVICE: reload authorized",
+        });
+        Ok(())
+    }
+}
+
+/// Legacy fixed-slot Notes session; its permit remains scoped to its selected
+/// document. The isolated client can now also be used by a catalog session.
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
+pub(crate) struct NoteSession {
+    document: sorveth_note::DocumentId,
+    client: NoteClient,
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "qemu-note-editor"))]
+impl NoteSession {
+    pub(crate) fn start(document: sorveth_note::DocumentId) -> Option<Self> {
+        Some(Self {
+            document,
+            client: NoteClient::start()?,
+        })
+    }
+
+    pub(crate) fn retire(self) -> Option<()> {
+        self.client.retire()
+    }
+
+    pub(crate) fn load_draft(&mut self, doc: &crate::note_editor::Document) -> Result<(), ()> {
+        if doc.id() != self.document {
+            return Err(());
+        }
+        self.client.load_draft(doc.draft())
+    }
+
+    pub(crate) fn dispatch(&mut self, input: &[u8; 76]) -> Option<[u8; 133]> {
+        self.client.dispatch(input)
+    }
 }
 
 /// Single-use receipt from the private mailbox of the scheduler-selected
@@ -4168,18 +4215,7 @@ pub(crate) fn request_note_storage(
     session: &mut NoteSession,
     intent: crate::note_editor::StorageIntent,
 ) -> Result<NoteStoragePermit, ()> {
-    let output = session.dispatch(&intent.mailbox()).ok_or_else(|| {
-        crate::serial::write_line("FATAL: linked Notes storage request did not finish cleanly");
-        crate::halt_forever()
-    })?;
-    if !intent.accepts(&output) {
-        return Err(());
-    }
-    crate::serial::write_line(match intent {
-        crate::note_editor::StorageIntent::Open => "SORVETH NOTE SERVICE: open authorized",
-        crate::note_editor::StorageIntent::Save => "SORVETH NOTE SERVICE: save authorized",
-        crate::note_editor::StorageIntent::Reload => "SORVETH NOTE SERVICE: reload authorized",
-    });
+    session.client.request(intent)?;
     Ok(NoteStoragePermit {
         intent,
         document: session.document,

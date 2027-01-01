@@ -12,6 +12,14 @@ pub(crate) enum Event {
     Backspace,
 }
 impl Event {
+    #[cfg(feature = "qemu-catalog-note-client")]
+    pub(crate) fn valid(self) -> bool {
+        match self {
+            Self::Append(ch) => supported(ch),
+            Self::Backspace => true,
+        }
+    }
+
     pub(crate) fn mailbox(self) -> [u8; MAILBOX_SIZE] {
         let (op, ch) = match self {
             Self::Append(ch) => (1, ch),
@@ -79,92 +87,40 @@ fn storage_request_is_exact_and_carries_no_payload() {
     }
 }
 
-/// Last validated app snapshot, also carrying host-side save metadata.
-pub(crate) struct Document {
-    id: DocumentId,
-    label: sorveth_note::names::Label,
-    name_revision: Result<Option<sorveth_note::names::Revision>, sorveth_note::Error>,
+/// Validated app-private contents and the last confirmed persistent baseline.
+/// Identity and revision policy belong to the selected storage service, not
+/// the edit mailbox. Both the legacy and catalog paths share this validator.
+pub(crate) struct Draft {
     bytes: [u8; CAPACITY],
     len: usize,
-    generation: u32,
     saved_bytes: [u8; CAPACITY],
     saved_len: usize,
 }
 
-impl Document {
-    pub(crate) fn from_revision(
-        id: DocumentId,
-        revision: Option<Revision<'_>>,
-    ) -> Result<Self, ()> {
-        let (text, generation) = revision.map_or(("", 0), |r| (r.text, r.generation));
-        if text.len() > CAPACITY || !text.bytes().all(supported) {
-            // Never turn an unsupported saved note into an empty draft.
+impl Draft {
+    pub(crate) fn from_text(text: &[u8]) -> Result<Self, ()> {
+        if text.len() > CAPACITY || !text.iter().copied().all(supported) {
+            // Never turn unsupported persisted content into an empty draft.
             return Err(());
         }
         let mut bytes = [0; CAPACITY];
-        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        bytes[..text.len()].copy_from_slice(text);
         Ok(Self {
-            id,
-            label: sorveth_note::names::label(id, Ok(None)),
-            name_revision: Ok(None),
             bytes,
             len: text.len(),
-            generation,
             saved_bytes: bytes,
             saved_len: text.len(),
         })
     }
 
-    pub(crate) fn id(&self) -> DocumentId {
-        self.id
-    }
-
-    pub(crate) fn set_name_revision(
-        &mut self,
-        id: DocumentId,
-        revision: Result<Option<sorveth_note::names::Revision>, sorveth_note::Error>,
-    ) -> Result<(), ()> {
-        if id != self.id {
-            return Err(());
-        }
-        self.label = sorveth_note::names::label(id, revision);
-        self.name_revision = revision;
-        Ok(())
-    }
-
-    pub(crate) fn name_revision(
-        &self,
-    ) -> Result<Option<sorveth_note::names::Revision>, sorveth_note::Error> {
-        self.name_revision
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        self.label.name.as_str()
-    }
-
-    /// Check the committed baseline, not the working draft, including the
-    /// selected identity. Equal generations on different documents or
-    /// records cannot authorize a write.
-    pub(crate) fn matches_revision(&self, id: DocumentId, revision: Option<Revision<'_>>) -> bool {
-        if id != self.id {
-            return false;
-        }
-        match revision {
-            None => self.generation == 0,
-            Some(r) => {
-                self.generation == r.generation
-                    && r.text.as_bytes() == &self.saved_bytes[..self.saved_len]
-            }
-        }
+    pub(crate) fn saved_bytes(&self) -> &[u8] {
+        &self.saved_bytes[..self.saved_len]
     }
 
     pub(crate) fn text(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).expect("checked ASCII")
     }
 
-    pub(crate) fn generation(&self) -> u32 {
-        self.generation
-    }
     pub(crate) fn dirty(&self) -> bool {
         self.len != self.saved_len || self.bytes != self.saved_bytes
     }
@@ -241,13 +197,118 @@ impl Document {
         Ok(result)
     }
 
+    /// Called only by the storage owner after exact verified publication.
+    pub(crate) fn mark_saved(&mut self) {
+        self.saved_bytes = self.bytes;
+        self.saved_len = self.len;
+    }
+}
+
+/// Legacy fixed-slot editor document. Its storage identity and name metadata
+/// remain unchanged; it uses the same app draft validator as the catalog.
+pub(crate) struct Document {
+    id: DocumentId,
+    label: sorveth_note::names::Label,
+    name_revision: Result<Option<sorveth_note::names::Revision>, sorveth_note::Error>,
+    draft: Draft,
+    generation: u32,
+}
+
+impl Document {
+    pub(crate) fn from_revision(
+        id: DocumentId,
+        revision: Option<Revision<'_>>,
+    ) -> Result<Self, ()> {
+        let (text, generation) = revision.map_or(("", 0), |r| (r.text, r.generation));
+        Ok(Self {
+            id,
+            label: sorveth_note::names::label(id, Ok(None)),
+            name_revision: Ok(None),
+            draft: Draft::from_text(text.as_bytes())?,
+            generation,
+        })
+    }
+
+    pub(crate) fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    pub(crate) fn set_name_revision(
+        &mut self,
+        id: DocumentId,
+        revision: Result<Option<sorveth_note::names::Revision>, sorveth_note::Error>,
+    ) -> Result<(), ()> {
+        if id != self.id {
+            return Err(());
+        }
+        self.label = sorveth_note::names::label(id, revision);
+        self.name_revision = revision;
+        Ok(())
+    }
+
+    pub(crate) fn name_revision(
+        &self,
+    ) -> Result<Option<sorveth_note::names::Revision>, sorveth_note::Error> {
+        self.name_revision
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        self.label.name.as_str()
+    }
+
+    /// Check the committed baseline, not the working draft, including the
+    /// selected identity. Equal generations on different documents or
+    /// records cannot authorize a write.
+    pub(crate) fn matches_revision(&self, id: DocumentId, revision: Option<Revision<'_>>) -> bool {
+        if id != self.id {
+            return false;
+        }
+        match revision {
+            None => self.generation == 0,
+            Some(r) => {
+                self.generation == r.generation && r.text.as_bytes() == self.draft.saved_bytes()
+            }
+        }
+    }
+
+    pub(crate) fn draft(&self) -> &Draft {
+        &self.draft
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        self.draft.text()
+    }
+
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        self.draft.dirty()
+    }
+
+    pub(crate) fn load_mailbox(&self) -> [u8; MAILBOX_SIZE] {
+        self.draft.load_mailbox()
+    }
+
+    pub(crate) fn accepts_load(&self, frame: &[u8; FRAME_SIZE]) -> bool {
+        self.draft.accepts_load(frame)
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        event: Event,
+        frame: &[u8; FRAME_SIZE],
+    ) -> Result<EditResult, ()> {
+        self.draft.accept(event, frame)
+    }
+
     pub(crate) fn saved(&mut self, generation: u32) -> bool {
         if self.generation.checked_add(1) != Some(generation) {
             return false;
         }
         self.generation = generation;
-        self.saved_bytes = self.bytes;
-        self.saved_len = self.len;
+        self.draft.mark_saved();
         true
     }
 }

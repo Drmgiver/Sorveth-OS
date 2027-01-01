@@ -13,6 +13,7 @@ bench = false
 [features]
 qemu-space = ["sorveth-core/qemu-space"]
 qemu-storage-catalog = ["sorveth-core/qemu-storage-catalog"]
+qemu-catalog-note-client = ["sorveth-core/qemu-catalog-note-client"]
 qemu-note-disk = ["sorveth-core/qemu-note-disk"]
 qemu-note-names = ["sorveth-core/qemu-note-names"]
 qemu-note-editor = ["sorveth-core/qemu-note-editor"]

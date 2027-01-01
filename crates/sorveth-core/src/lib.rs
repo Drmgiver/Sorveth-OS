@@ -6,6 +6,8 @@
 
 #[cfg(target_arch = "x86_64")]
 mod address_scheduler;
+#[cfg(all(target_arch = "x86_64", feature = "qemu-catalog-note-client"))]
+mod catalog_note;
 #[cfg(feature = "qemu-storage-catalog")]
 mod catalog_service;
 mod fibers;
@@ -381,7 +383,11 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
     }
     // Never return into UEFI's stack. Both QEMU modes and the interactive
     // monitor execute on Sorveth's own statically retained kernel stack.
-    #[cfg(all(target_arch = "x86_64", feature = "qemu-storage-catalog"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        feature = "qemu-storage-catalog",
+        not(feature = "qemu-catalog-note-client")
+    ))]
     note_disk::storage_probe();
     #[cfg(all(
         target_arch = "x86_64",
@@ -396,14 +402,17 @@ pub fn kernel_main(boot: &BootInfo) -> ! {
         not(feature = "qemu-storage-catalog")
     ))]
     note_disk::names_probe();
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        any(
-            feature = "qemu-note-disk",
-            feature = "qemu-note-names",
-            feature = "qemu-storage-catalog"
-        )
-    )))]
+    #[cfg(any(
+        feature = "qemu-catalog-note-client",
+        not(all(
+            target_arch = "x86_64",
+            any(
+                feature = "qemu-note-disk",
+                feature = "qemu-note-names",
+                feature = "qemu-storage-catalog"
+            )
+        ))
+    ))]
     stack::enter(memory_summary, *boot)
 }
 

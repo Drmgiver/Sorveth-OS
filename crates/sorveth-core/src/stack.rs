@@ -577,7 +577,10 @@ extern "efiapi" fn continue_on_owned_stack() -> ! {
     crate::serial::write_line(
         "SORVETH M2-K.3a: process mappings recreated from zeroed next-generation frames",
     );
-    #[cfg(feature = "qemu-space")]
+    #[cfg(feature = "qemu-catalog-note-client")]
+    crate::note_disk::catalog_note_probe();
+
+    #[cfg(all(feature = "qemu-space", not(feature = "qemu-catalog-note-client")))]
     {
         // The experiment's dynamic-root audit still depends on the
         // bootstrap mappings being registered. Leave both roots idle;

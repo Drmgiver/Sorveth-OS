@@ -678,6 +678,26 @@ mod tests {
     }
 }
 
+#[cfg(feature = "qemu-storage-catalog")]
+struct CatalogDisk(Disk, sorveth_note::catalog::Geometry);
+
+#[cfg(feature = "qemu-storage-catalog")]
+impl sorveth_note::catalog_io::BlockDevice for CatalogDisk {
+    type Error = Failure;
+    fn geometry(&self) -> sorveth_note::catalog::Geometry {
+        self.1
+    }
+    fn read_sector(&mut self, index: u32) -> Result<Slot, Failure> {
+        unsafe { self.0.read_lba(index) }
+    }
+    fn write_sector(&mut self, index: u32, bytes: &Slot) -> Result<(), Failure> {
+        unsafe { self.0.write_lba(index, bytes) }
+    }
+    fn flush(&mut self) -> Result<(), Failure> {
+        unsafe { self.0.flush() }
+    }
+}
+
 // Separate feature-only catalog device. No normal kernel or app can mount it.
 // The old note fixture's serial never grants this authority.
 #[cfg(feature = "qemu-storage-catalog")]
@@ -685,28 +705,12 @@ mod catalog_probe {
     use super::*;
     use sorveth_note::{
         catalog::{self, Geometry},
-        catalog_io::{self, BlockDevice, Volume},
+        catalog_io::{self, Volume},
     };
     const ID: &[u8; 20] = b"SVCAT-VM-DATA-ONLY  ";
     const A: [u8; 1407] = [0x35; 1407];
     const B: [u8; 513] = [0x92; 513];
     const C: [u8; 1800] = [0x71; 1800];
-    struct CatalogDisk(Disk, Geometry);
-    impl BlockDevice for CatalogDisk {
-        type Error = Failure;
-        fn geometry(&self) -> Geometry {
-            self.1
-        }
-        fn read_sector(&mut self, index: u32) -> Result<Slot, Failure> {
-            unsafe { self.0.read_lba(index) }
-        }
-        fn write_sector(&mut self, index: u32, bytes: &Slot) -> Result<(), Failure> {
-            unsafe { self.0.write_lba(index, bytes) }
-        }
-        fn flush(&mut self) -> Result<(), Failure> {
-            unsafe { self.0.flush() }
-        }
-    }
     fn check() -> Result<(), Failure> {
         use crate::catalog_service::{Error as ServiceError, Service};
         use sorveth_cap::{Handle, Rights};
@@ -856,4 +860,215 @@ mod catalog_probe {
 #[cfg(feature = "qemu-storage-catalog")]
 pub(crate) fn storage_probe() -> ! {
     catalog_probe::run()
+}
+
+/// Separate fixture that runs only after the audited native process roots
+/// are available. Never accepts the old fixed-note or catalog-only serials.
+#[cfg(feature = "qemu-catalog-note-client")]
+mod catalog_note_fixture {
+    use super::*;
+    use crate::{
+        catalog_note::{CatalogNote, Error as NoteError},
+        catalog_service::{Error as ServiceError, Service},
+        note_editor::{EditResult, Event},
+    };
+    use sorveth_cap::Rights;
+    use sorveth_note::{
+        catalog::{self, Geometry},
+        catalog_io::{self, Volume},
+    };
+
+    const SERIAL: &[u8; 20] = b"SVNOTE-CATALOG-ONLY ";
+    const ARCHIVE: [u8; 513] = [0x99; 513];
+
+    fn check() -> Result<(), Failure> {
+        let disk = unsafe { Disk::bind_serial(SERIAL) }?;
+        let mut disk = CatalogDisk(
+            disk,
+            Geometry::new(*b"SORVETH-NOTE-V01", 4096).map_err(|_| Failure::Record)?,
+        );
+        let mut volume = Volume::new(&mut disk);
+        let fresh = match volume.catalog() {
+            Err(catalog_io::Error::Catalog(catalog::Error::Unformatted)) => {
+                volume.format_blank().map_err(|_| Failure::Record)?;
+                true
+            }
+            Ok(c) if c.generation() == 5 => false,
+            _ => return Err(Failure::Record),
+        };
+        let mut service = Service::new(volume).map_err(|_| Failure::Record)?;
+        if fresh {
+            // Supervisor creates dynamically allocated files; the native
+            // client receives none of the ids, names, capabilities or LBAs.
+            if service
+                .provision("Alpha", b"ALPHA")
+                .map_err(|_| Failure::Record)?
+                != 1
+                || service
+                    .provision("Beta", b"BETA")
+                    .map_err(|_| Failure::Record)?
+                    != 2
+                || service
+                    .provision("Archive", &ARCHIVE)
+                    .map_err(|_| Failure::Record)?
+                    != 3
+            {
+                return Err(Failure::Record);
+            }
+        }
+        let before = crate::FRAME_POOL.status().map_err(|_| Failure::Record)?;
+        let claims = crate::FRAME_POOL
+            .claim_count()
+            .map_err(|_| Failure::Record)?;
+        let a = service
+            .grant(1, Rights::READ | Rights::WRITE)
+            .map_err(|_| Failure::Record)?;
+        let mut alpha = CatalogNote::open(&mut service, a).map_err(|_| Failure::Record)?;
+        if alpha.id() != 1
+            || alpha.name() != "Alpha"
+            || alpha.text() != if fresh { "ALPHA" } else { "ALPHAX" }
+            || alpha.dirty()
+        {
+            return Err(Failure::Record);
+        }
+        if fresh {
+            if alpha.edit(Event::Append(b'x')) != Err(())
+                || alpha.text() != "ALPHA"
+                || alpha.dirty()
+                || alpha.edit(Event::Append(b'X')) != Ok(EditResult::Changed)
+                || alpha.text() != "ALPHAX"
+                || !alpha.dirty()
+            {
+                return Err(Failure::Record);
+            }
+            let mut alpha_after_refusal = match alpha.close(&mut service) {
+                Ok(()) => return Err(Failure::Record),
+                Err(note) => note,
+            };
+            if alpha_after_refusal.save(&mut service) != Ok(true)
+                || alpha_after_refusal.dirty()
+                || alpha_after_refusal.save(&mut service) != Ok(false)
+                || alpha_after_refusal.edit(Event::Append(b'Y')) != Ok(EditResult::Changed)
+                || alpha_after_refusal.text() != "ALPHAXY"
+            {
+                return Err(Failure::Record);
+            }
+            alpha_after_refusal
+                .reload(&mut service)
+                .map_err(|_| Failure::Record)?;
+            if alpha_after_refusal.text() != "ALPHAX" || alpha_after_refusal.dirty() {
+                return Err(Failure::Record);
+            }
+            alpha = alpha_after_refusal;
+            crate::serial::write_line(
+                "SORVETH CATALOG CLIENT: saved native edit, dirty close refused, reload restored",
+            );
+        }
+        alpha.close(&mut service).map_err(|_| Failure::Record)?;
+        if service.inspect(a) != Err(ServiceError::Authority) {
+            return Err(Failure::Record);
+        }
+
+        // A new linked session is explicitly granted only Beta read access.
+        // Native Save intent succeeds at the mailbox but storage denies it.
+        let b = service
+            .grant(2, Rights::READ)
+            .map_err(|_| Failure::Record)?;
+        let mut beta = CatalogNote::open(&mut service, b).map_err(|_| Failure::Record)?;
+        if beta.id() != 2
+            || beta.name() != "Beta"
+            || beta.text() != "BETA"
+            || beta.edit(Event::Append(b'Z')) != Ok(EditResult::Changed)
+            || beta.save(&mut service) != Err(NoteError::Storage(ServiceError::Authority))
+            || beta.text() != "BETAZ"
+            || !beta.dirty()
+        {
+            return Err(Failure::Record);
+        }
+        beta.reload(&mut service).map_err(|_| Failure::Record)?;
+        if beta.text() != "BETA" || beta.dirty() {
+            return Err(Failure::Record);
+        }
+        beta.close(&mut service).map_err(|_| Failure::Record)?;
+        if service.inspect(b) != Err(ServiceError::Authority) {
+            return Err(Failure::Record);
+        }
+        crate::serial::write_line(
+            "SORVETH CATALOG CLIENT: native read-only save refused and draft preserved",
+        );
+
+        let c = service
+            .grant(3, Rights::READ)
+            .map_err(|_| Failure::Record)?;
+        if !matches!(
+            CatalogNote::open(&mut service, c),
+            Err(NoteError::Unsupported)
+        ) {
+            return Err(Failure::Record);
+        }
+        let mut archive = [0; 513];
+        let c0 = service.inspect(c).map_err(|_| Failure::Record)?;
+        service
+            .read(c, c0, &mut archive)
+            .map_err(|_| Failure::Record)?;
+        if archive != ARCHIVE {
+            return Err(Failure::Record);
+        }
+        service.revoke(c).map_err(|_| Failure::Record)?;
+        crate::serial::write_line("SORVETH CATALOG CLIENT: unsupported file refused intact");
+
+        // Reopen Alpha through an entirely new native address space and grant.
+        let a2 = service
+            .grant(1, Rights::READ)
+            .map_err(|_| Failure::Record)?;
+        let alpha = CatalogNote::open(&mut service, a2).map_err(|_| Failure::Record)?;
+        if a == a2 || alpha.text() != "ALPHAX" || alpha.dirty() {
+            return Err(Failure::Record);
+        }
+        alpha.close(&mut service).map_err(|_| Failure::Record)?;
+        let inventory = service.inventory().map_err(|_| Failure::Record)?;
+        if inventory.generation() != 5
+            || inventory.files().count() != 3
+            || crate::FRAME_POOL
+                .status()
+                .map_err(|_| Failure::Record)?
+                .available_pages
+                != before.available_pages
+            || crate::FRAME_POOL
+                .claim_count()
+                .map_err(|_| Failure::Record)?
+                != claims
+        {
+            return Err(Failure::Record);
+        }
+        crate::serial::write_line(if fresh {
+            "SORVETH CATALOG CLIENT: distinct grants and native roots reclaimed"
+        } else {
+            "SORVETH CATALOG CLIENT: fresh boot recovered named file contents without save"
+        });
+        Ok(())
+    }
+
+    pub(super) fn run() -> ! {
+        let code = match check() {
+            Ok(()) => 0x10,
+            Err(Failure::WrongDevice) => {
+                crate::serial::write_line("SORVETH CATALOG CLIENT: refused wrong device");
+                0x11
+            }
+            Err(_) => {
+                crate::serial::write_line(
+                    "SORVETH CATALOG CLIENT: refused invalid or nonblank volume",
+                );
+                0x12
+            }
+        };
+        unsafe { out8(0xf4, code) };
+        crate::halt_forever()
+    }
+}
+
+#[cfg(feature = "qemu-catalog-note-client")]
+pub(crate) fn catalog_note_probe() -> ! {
+    catalog_note_fixture::run()
 }

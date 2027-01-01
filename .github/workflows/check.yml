@@ -18,6 +18,8 @@ jobs:
         run: cargo test -p sorveth-core --features qemu-note-disk note_disk::tests
       - name: Scoped catalog service host tests
         run: cargo test -p sorveth-core --features qemu-storage-catalog --lib catalog_service::tests
+      - name: Catalog-backed native Notes host tests
+        run: cargo test -p sorveth-core --features qemu-catalog-note-client --lib
       - name: Native note editor host tests
         run: cargo test -p sorveth-core --features qemu-note-editor
       - name: Build and preflight independent native ELF fixture
@@ -85,6 +87,10 @@ jobs:
         env:
           SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
         run: bash scripts/smoke-storage-catalog.sh
+      - name: Native catalog Notes client, scoped edits and fresh boot
+        env:
+          SORVETH_QEMU_ARTIFACT_DIR: ${{ runner.temp }}/sorveth-qemu
+        run: bash scripts/smoke-catalog-note-client.sh
       - name: Preserve boot diagnostics (including failures)
         if: always()
         uses: actions/upload-artifact@v4

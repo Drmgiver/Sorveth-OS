@@ -50,6 +50,10 @@ impl Snapshot {
     pub(crate) fn len(self) -> u32 {
         self.file.len()
     }
+    #[cfg(feature = "qemu-catalog-note-client")]
+    pub(crate) fn same_grant(self, other: Self) -> bool {
+        self.session == other.session && self.grant == other.grant && self.id() == other.id()
+    }
 }
 
 /// One kernel-selected session on one exclusively borrowed authorized
@@ -149,6 +153,33 @@ impl<'a, B: BlockDevice> Service<'a, B> {
 
     pub(crate) fn revoke(&mut self, handle: Handle) -> Result<(), Error<B::Error>> {
         self.caps.revoke(handle).map_err(|_| Error::Authority)
+    }
+
+    #[cfg(feature = "qemu-catalog-note-client")]
+    pub(crate) fn inspect_bound(
+        &mut self,
+        expected: Snapshot,
+    ) -> Result<Snapshot, Error<B::Error>> {
+        // Reload may accept a newer revision, but never another service or
+        // another grant. Check the identity before touching either medium.
+        if expected.session != self.session
+            || self.identity(expected.grant, Rights::READ)? != expected.id()
+        {
+            return Err(Error::Authority);
+        }
+        self.inspect(expected.grant)
+    }
+
+    #[cfg(feature = "qemu-catalog-note-client")]
+    pub(crate) fn revoke_snapshot(&mut self, expected: Snapshot) -> Result<(), Error<B::Error>> {
+        // The owner can close the bound session even during recovery; do not
+        // resolve a possibly recycled numeric handle in another service.
+        if expected.session != self.session
+            || self.identity(expected.grant, Rights::READ)? != expected.id()
+        {
+            return Err(Error::Authority);
+        }
+        self.revoke(expected.grant)
     }
 
     fn identity(&self, handle: Handle, rights: Rights) -> Result<u32, Error<B::Error>> {
@@ -521,5 +552,33 @@ mod tests {
         let recovered = s.inspect(a).unwrap();
         s.read(a, recovered, &mut output).unwrap();
         assert_eq!(output, [1; 600]);
+    }
+    #[cfg(feature = "qemu-catalog-note-client")]
+    #[test]
+    fn bound_reload_and_close_never_resolve_recycled_foreign_grant() {
+        let probe_a = IoProbe::default();
+        let probe_b = IoProbe::default();
+        let mut disk_a = Disk::new(&probe_a);
+        let mut disk_b = Disk::new(&probe_b);
+        setup(&mut disk_a);
+        setup(&mut disk_b);
+        let mut a = Service::new(Volume::new(&mut disk_a)).unwrap();
+        let mut b = Service::new(Volume::new(&mut disk_b)).unwrap();
+        let ha = a.grant(1, FILE_RIGHTS).unwrap();
+        let hb = b.grant(2, FILE_RIGHTS).unwrap();
+        assert_eq!(ha, hb);
+        let sa = a.inspect(ha).unwrap();
+        let sb = b.inspect(hb).unwrap();
+        let before = (probe_b.reads.get(), probe_b.writes.get());
+        assert_eq!(b.inspect_bound(sa), Err(Error::Authority));
+        assert_eq!(b.revoke_snapshot(sa), Err(Error::Authority));
+        assert!(!sa.same_grant(sb));
+        assert_eq!((probe_b.reads.get(), probe_b.writes.get()), before);
+        let next = a.replace(ha, sa, &[7]).unwrap();
+        assert!(next.same_grant(sa));
+        assert_eq!(a.inspect_bound(sa), Ok(next)); // trusted explicit reload
+        a.revoke_snapshot(sa).unwrap(); // same scope, even after mutation
+        assert_eq!(a.inspect(ha), Err(Error::Authority));
+        assert_eq!(b.inspect(hb), Ok(sb));
     }
 }
