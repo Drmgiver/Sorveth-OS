@@ -109,3 +109,45 @@ failures. Seven host regression tests exercise these cases and are
 required by source CI. Existing guest readiness, input, pixels, disk
 oracles, exit status and timeout gates are unchanged. No guest
 kernel, driver, capability or storage logic is changed in this pass.
+
+## Flush completion and save-failure presentation
+
+Exact monitor-transport run 53235813600 (f482ad2d73a68874d98e732c09dd1a05b61bfa31)
+passed the full older native GUI suite, source and independent-root
+checks. The independent copy job 164859431953 successfully created
+BACKUP, opened its original ALPHA text, and accepted an independent
+edit. The subsequent Save request reached the authorized storage
+service, but FLUSH CACHE timed out with status 0xc0 (BUSY). Thus the
+first copy was real; the new revision was **not** reported saved.
+Artifact 18438899612 contains the actual successful copy and refused-save
+serial trace. No cold reboot proof for that attempted save. The exact
+rerun of the earlier 53222661153 passed every check, and the exact
+53235813600 failed-job rerun also passed all five jobs. Both are
+separate experiments; neither erases the repeated real flush timeouts.
+
+The fixture ATA driver previously used the ordinary 1,000,000-poll
+budget for every operation. A flush is different: it can block on the
+host backing-file synchronization. The in-flight FLUSH CACHE command
+now has a bounded 16,000,000-poll budget; ordinary read/write/identify
+budgets stay at 1,000,000. This is a poll count, not a promised elapsed
+time or hardware workaround. The driver still refuses BUSY, unexpected
+DRQ, error or invalid status, and never sends a retrying flush command
+or writes an additional sector to make it pass. A delayed valid
+completion records its poll count; every error records the last
+observed status and count. Both exact copy payload readback and
+metadata publication readback remain mandatory. Existing storage
+uncertainty/quarantine semantics and all disk oracles remain unchanged.
+
+A real failed save now distinguishes RECOVERY REQUIRED (metadata
+publication may have occurred), STORAGE CHANGED and NO FREE SPACE
+from generic SAVE FAILED, without marking a dirty draft saved or
+granting retry authority. The harness recognizes explicit refusal
+during an expected-success mutation immediately, saves the last
+actual failure frame when possible, and rejects even an artificial
+trace containing both refusal and success. Explicit negative tests
+still validate their exact refusal and frame. Unit tests exercise the
+same polling loop using delayed BUSY, DRQ mismatch, fatal status and
+bounded exhaustion, plus save-failure presentation. The actual failed
+trace is replayed through the new recognizer. A fresh native regression
+run is required to verify the longer flush window and UI changes;
+no general ATA hardware support or recovery workflow is claimed.

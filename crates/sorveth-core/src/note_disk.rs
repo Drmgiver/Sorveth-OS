@@ -56,9 +56,13 @@ unsafe fn delay() {
     }
 }
 
-// Keep the existing bounded poll and readiness rules. Report the exact
-// operation and last observed status on failure, without another port read
-// (the command may have transitioned since the last poll).
+// Preserve the existing readiness rules. The disposable IDE fixture uses
+// bounded polls, not a calibrated wall clock. FLUSH CACHE can wait on a
+// host backing-file sync; repeated real guest timeouts showed BUSY at
+// the original budget. Only this command gets more polls of the SAME
+// in-flight command, never a second command or a weakened completion.
+const IO_POLLS: u32 = 1_000_000;
+const FLUSH_POLLS: u32 = 16_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Poll {
     Pending,
@@ -93,21 +97,49 @@ fn report_wait_failure(stage: &str, status: u8, data: bool, timeout: bool) {
     crate::serial::write_line("");
 }
 
-unsafe fn wait(stage: &str, data: bool) -> Result<(), Failure> {
+// Factored loop so host tests exercise the very same bounded policy as
+// port I/O. The last status is returned without an extra device read.
+fn poll_until(
+    mut sample: impl FnMut() -> u8,
+    data: bool,
+    budget: u32,
+) -> Result<u32, (Failure, u8, u32)> {
     let mut status = 0;
-    for _ in 0..1_000_000 {
-        status = in8(ALT);
+    for attempt in 1..=budget {
+        status = sample();
         match poll_status(status, data) {
-            Poll::DeviceError => {
-                report_wait_failure(stage, status, data, false);
-                return Err(Failure::Device);
-            }
-            Poll::Ready => return Ok(()),
+            Poll::DeviceError => return Err((Failure::Device, status, attempt)),
+            Poll::Ready => return Ok(attempt),
             Poll::Pending => core::hint::spin_loop(),
         }
     }
-    report_wait_failure(stage, status, data, true);
-    Err(Failure::Timeout)
+    Err((Failure::Timeout, status, budget))
+}
+
+unsafe fn wait_with_budget(stage: &str, data: bool, budget: u32) -> Result<(), Failure> {
+    match poll_until(|| in8(ALT), data, budget) {
+        Ok(polls) => {
+            if polls > IO_POLLS {
+                crate::serial::write("SORVETH NOTE ATA: ");
+                crate::serial::write(stage);
+                crate::serial::write(" extended completion polls=");
+                crate::serial::write_hex_u64(u64::from(polls));
+                crate::serial::write_line("");
+            }
+            Ok(())
+        }
+        Err((failure, status, polls)) => {
+            report_wait_failure(stage, status, data, failure == Failure::Timeout);
+            crate::serial::write("SORVETH NOTE ATA: poll count=");
+            crate::serial::write_hex_u64(u64::from(polls));
+            crate::serial::write_line("");
+            Err(failure)
+        }
+    }
+}
+
+unsafe fn wait(stage: &str, data: bool) -> Result<(), Failure> {
+    wait_with_budget(stage, data, IO_POLLS)
 }
 
 fn identify_ok(words: &[u16; 256]) -> bool {
@@ -269,7 +301,7 @@ impl Disk {
     unsafe fn flush(&self) -> Result<(), Failure> {
         out8(BASE + 7, 0xe7); // flush before any success marker
         delay();
-        wait("flush completion", false)
+        wait_with_budget("flush completion", false, FLUSH_POLLS)
     }
 }
 
@@ -636,6 +668,65 @@ mod tests {
                 };
                 assert_eq!(poll_status(status, data), expected);
             }
+        }
+    }
+
+    #[test]
+    fn flush_budget_is_bounded_and_does_not_accept_busy() {
+        // Ordinary read/write budget must still reject this completion.
+        let mut count = 0;
+        let mut delayed = || {
+            count += 1;
+            if count <= IO_POLLS {
+                0xc0
+            } else {
+                0x40
+            }
+        };
+        assert_eq!(
+            poll_until(&mut delayed, false, IO_POLLS),
+            Err((Failure::Timeout, 0xc0, IO_POLLS))
+        );
+        assert_eq!(count, IO_POLLS);
+
+        let mut count = 0;
+        assert_eq!(
+            poll_until(
+                || {
+                    count += 1;
+                    if count <= IO_POLLS {
+                        0xc0
+                    } else {
+                        0x40
+                    }
+                },
+                false,
+                FLUSH_POLLS
+            ),
+            Ok(IO_POLLS + 1)
+        );
+        assert_eq!(count, IO_POLLS + 1);
+        assert!(FLUSH_POLLS > IO_POLLS);
+        // Small budgets are sufficient to prove exact poll boundaries.
+        assert_eq!(
+            poll_until(|| 0xc0, false, 4),
+            Err((Failure::Timeout, 0xc0, 4))
+        );
+        assert_eq!(
+            poll_until(|| 0x48, false, 4),
+            Err((Failure::Timeout, 0x48, 4))
+        );
+        assert_eq!(
+            poll_until(|| 0x40, true, 4),
+            Err((Failure::Timeout, 0x40, 4))
+        );
+        for bad in [0x00, 0xff, 0x41, 0x60] {
+            let mut sample = [0xc0, bad, 0x40].into_iter();
+            assert_eq!(
+                poll_until(|| sample.next().unwrap(), false, FLUSH_POLLS),
+                Err((Failure::Device, bad, 2))
+            );
+            assert_eq!(sample.next(), Some(0x40)); // no read after device error
         }
     }
 

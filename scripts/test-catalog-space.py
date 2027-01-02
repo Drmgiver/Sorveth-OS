@@ -368,9 +368,29 @@ def startup_ready(serial_text):
     if failed:
         phases=[line for line in lines if line.startswith(MARK+"failed phase=")]
         ata=[line for line in lines if line.startswith("SORVETH NOTE ATA: ")]
-        detail="; ".join(phases[-1:]+ata[-1:]+failed[-1:])
+        detail="; ".join(phases[-1:]+ata[-2:]+failed[-1:])
         raise RuntimeError("Catalog guest startup refused: "+detail)
     return ("SORVETH SPACE PROBE: ready" in lines and MARK+"volume ready" in lines)
+
+
+# Only successful mutation expectations use refusal detection. Explicit
+# negative probes still require their exact expected event and pixels.
+SUCCESS_MUTATIONS = {"saved": "save refused", "file created": "name refused",
+                     "file renamed": "name refused", "file copied": "name refused",
+                     "file deleted": "name refused"}
+
+
+def action_ready(serial_text, expected):
+    lines = serial_text.splitlines()
+    name = expected.removeprefix(MARK)
+    if name in SUCCESS_MUTATIONS:
+        refused = MARK + SUCCESS_MUTATIONS[name]
+        if refused in lines:
+            details = [line for line in lines if line.startswith(
+                ("SORVETH NOTE ATA: ", MARK+"save failure reason="))]
+            raise RuntimeError("Catalog mutation refused while waiting for "+
+                name+": "+"; ".join(details[-3:]+[refused]))
+    return expected in lines
 
 
 def main(folder, mode):
@@ -386,7 +406,18 @@ def main(folder, mode):
             def output():
                 return log.read_text(errors="replace") if log.exists() else ""
             def wait(mark, offset=0):
-                space.until(lambda: mark in output()[offset:], 60)
+                try:
+                    space.until(lambda: action_ready(output()[offset:], mark), 60)
+                except RuntimeError:
+                    # Preserve the live failure frame when possible; do not
+                    # inject any more guest input or mask the original error.
+                    try:
+                        path = folder/"last-failed-action.ppm"
+                        cmd("screendump", {"filename": str(path)})
+                        space.save_png(path, folder/"last-failed-action.png")
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                    raise
             def key(name, mark):
                 offset = len(output())
                 cmd("human-monitor-command", {"command-line": f"sendkey {name} 100"})
@@ -498,6 +529,23 @@ def test_startup_ready():
         else:
             raise AssertionError("Fatal fixture startup was not rejected")
     print("Catalog startup classification replay: PASS")
+    refusal=MARK+"save refused\n"
+    ata="SORVETH NOTE ATA: flush completion timeout expected idle status=0xc0\n"
+    assert action_ready(MARK+"saved\n",MARK+"saved")
+    assert not action_ready(MARK+"saved partially\n",MARK+"saved")
+    assert action_ready(refusal,MARK+"save refused")
+    assert action_ready(MARK+"name refused\n",MARK+"name refused")
+    for transcript, expected in ((ata+refusal, "saved"),
+            (MARK+"name refused\n", "file copied"),
+            (MARK+"save failure reason=RECOVERY REQUIRED\n"+refusal, "saved"),
+            (refusal+MARK+"saved\n", "saved")):
+        try:
+            action_ready(transcript,MARK+expected)
+        except RuntimeError as error:
+            assert "Catalog mutation refused" in str(error) and expected in str(error)
+        else:
+            raise AssertionError("Refusal unexpectedly accepted")
+    print("Catalog action refusal classification replay: PASS")
 
 
 if __name__ == "__main__":

@@ -428,6 +428,19 @@ fn storage_status<E>(error: ServiceError<E>) -> &'static str {
     }
 }
 
+// Distinguish a potentially published revision from a refused write.
+// CatalogNote retains its dirty draft on every error; this is display
+// guidance only, not authority to retry or discard it.
+fn note_save_status<E>(error: NoteError<E>) -> &'static str {
+    match error {
+        NoteError::Storage(error) => match storage_status(error) {
+            "STORAGE REFUSED" => "SAVE FAILED",
+            specific => specific,
+        },
+        _ => "SAVE FAILED",
+    }
+}
+
 pub(super) struct NoteView {
     name: [u8; MAX_NAME],
     name_len: usize,
@@ -834,8 +847,11 @@ impl Controller {
                         "NO CHANGES",
                         "SORVETH CATALOG SPACE: unchanged save skipped",
                     ),
-                    Err(_) => {
-                        Self::status(scene, "SAVE FAILED", "SORVETH CATALOG SPACE: save refused")
+                    Err(error) => {
+                        let status = note_save_status(error);
+                        crate::serial::write("SORVETH CATALOG SPACE: save failure reason=");
+                        crate::serial::write_line(status);
+                        Self::status(scene, status, "SORVETH CATALOG SPACE: save refused")
                     }
                 }
                 self.refresh(scene);
@@ -903,6 +919,37 @@ mod tests {
         );
         assert_eq!(Browser::hit(x - 1, y + 25, 800, 600), None);
     }
+    #[test]
+    fn uncertain_save_reports_recovery_not_success_or_generic_failure() {
+        assert_eq!(
+            note_save_status::<()>(NoteError::Storage(ServiceError::Storage(
+                catalog_io::Error::Uncertain
+            ))),
+            "RECOVERY REQUIRED"
+        );
+        assert_eq!(
+            note_save_status::<()>(NoteError::Storage(ServiceError::RecoveryRequired)),
+            "RECOVERY REQUIRED"
+        );
+        assert_eq!(
+            note_save_status::<()>(NoteError::Storage(ServiceError::Stale)),
+            "STORAGE CHANGED"
+        );
+        assert_eq!(
+            note_save_status::<()>(NoteError::Storage(ServiceError::Storage(
+                catalog_io::Error::Catalog(CatalogError::NoSpace)
+            ))),
+            "NO FREE SPACE"
+        );
+        assert_eq!(
+            note_save_status(NoteError::Storage(ServiceError::Storage(
+                catalog_io::Error::Io(())
+            ))),
+            "SAVE FAILED"
+        );
+        assert_eq!(note_save_status::<()>(NoteError::Client), "SAVE FAILED");
+    }
+
     #[test]
     fn browser_carries_exact_catalog_identity_not_slot_number() {
         use sorveth_note::{catalog, SLOT_SIZE};
