@@ -4,7 +4,7 @@
 use super::{Action, Scene, Surface, FOCUSED, INK, TEXT};
 use crate::{
     catalog_note::{CatalogNote, Error as NoteError},
-    catalog_service::{Error as ServiceError, Service},
+    catalog_service::{Error as ServiceError, Service, MAX_REQUEST},
     note_editor::{EditResult, Event, CAPACITY},
 };
 use sorveth_cap::Rights;
@@ -169,12 +169,25 @@ impl Browser {
                     match self.mode {
                         BrowserMode::Rename => "RENAME FILE",
                         BrowserMode::Delete => "DELETE FILE",
+                        BrowserMode::Copy if file.len() as usize > MAX_REQUEST => "TOO LARGE",
                         BrowserMode::Copy => "COPY FILE",
                         BrowserMode::Open if file.len() as usize > CAPACITY => "TOO LARGE",
                         BrowserMode::Open => "OPEN NOTE",
                     },
                     1,
                     FOCUSED,
+                );
+                // Byte count is independent of the name and stable ID.
+                // The guarded 2 MiB fixture fits its decimal count in this
+                // column even at the 480px minimum supported framebuffer.
+                surface.text(x + 184, top + 9, "B", 1, FOCUSED);
+                let (digits, start) = decimal(file.len());
+                surface.text(
+                    x + 196,
+                    top + 9,
+                    core::str::from_utf8(&digits[start..]).unwrap(),
+                    1,
+                    TEXT,
                 );
             } else {
                 surface.text(x + 20, top, "EMPTY", 1, TEXT);
@@ -278,6 +291,15 @@ impl NameDialog {
                 1,
                 TEXT,
             );
+            surface.text(x + 104, y + 43, "BYTES", 1, FOCUSED);
+            let (digits, start) = decimal(file.len());
+            surface.text(
+                x + 140,
+                y + 43,
+                core::str::from_utf8(&digits[start..]).unwrap(),
+                1,
+                TEXT,
+            );
         }
         surface.text(x + 8, y + 61, self.text(), 1, TEXT);
         surface.text(x + 8, y + 78, self.status, 1, FOCUSED);
@@ -323,6 +345,9 @@ impl NameDialog {
             NameIntent::Delete(file) | NameIntent::Copy(file) => {
                 if current.find(file.id()).copied() != Some(file) {
                     return Err("STORAGE CHANGED");
+                }
+                if matches!(self.intent, NameIntent::Copy(_)) && file.len() as usize > MAX_REQUEST {
+                    return Err("FILE TOO LARGE");
                 }
                 file.id()
             }
@@ -1086,6 +1111,52 @@ mod tests {
         service.revoke(b).unwrap();
         drop(service);
         assert_eq!(disk.writes, 8); // format, two data+metadata, create, remove, new name
+    }
+
+    #[test]
+    fn browser_byte_sizes_and_copy_bound_are_visible_even_at_minimum_width() {
+        use sorveth_note::{catalog, SLOT_SIZE};
+        struct Witness {
+            label: bool,
+            size: bool,
+            bound: bool,
+        }
+        impl Surface for Witness {
+            fn rect(&mut self, _: u32, _: u32, _: u32, _: u32, _: u32) {}
+            fn text(&mut self, x: u32, _: u32, text: &str, scale: u32, _: u32) {
+                // Browser occupies x=146..386 on a 480px surface. The
+                // seven-digit capacity of the real fixture fits inside.
+                assert!(x + text.len() as u32 * 6 * scale <= 386, "{text}");
+                self.label |= text == "B" || text == "BYTES";
+                self.size |= text == "65537";
+                self.bound |= text == "TOO LARGE";
+            }
+        }
+        let geometry = catalog::Geometry::new(*b"SORVETH-SPACE-01", 4096).unwrap();
+        let mut slots = [[0; SLOT_SIZE]; 2];
+        let plan = catalog::format(geometry, &slots).unwrap();
+        slots[plan.index] = plan.metadata;
+        let plan = catalog::put(geometry, &slots, None, "Large", &[0; MAX_REQUEST + 1]).unwrap();
+        slots[plan.index] = plan.metadata;
+        let catalog = catalog::open(geometry, &slots).unwrap();
+        let mut witness = Witness {
+            label: false,
+            size: false,
+            bound: false,
+        };
+        Browser::new(catalog, BrowserMode::Copy).draw(480, 320, &mut witness);
+        assert!(witness.label && witness.size && witness.bound);
+        let mut witness = Witness {
+            label: false,
+            size: false,
+            bound: false,
+        };
+        NameDialog::new(catalog, NameIntent::Copy(*catalog.find(1).unwrap())).draw(
+            480,
+            320,
+            &mut witness,
+        );
+        assert!(witness.label && witness.size);
     }
 
     #[test]

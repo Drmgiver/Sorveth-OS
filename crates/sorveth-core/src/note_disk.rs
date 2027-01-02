@@ -1084,6 +1084,257 @@ pub(crate) fn catalog_note_probe() -> ! {
     catalog_note_fixture::run()
 }
 
+// The GUI fixture must distinguish rejected media from transient device
+// errors and uncertain publication. A failed format/seed is never retried
+// automatically or mislabeled as a nonblank disk.
+#[cfg(feature = "qemu-catalog-space")]
+mod space_mount {
+    use crate::catalog_service::{Error as ServiceError, Service};
+    use sorveth_note::{
+        catalog::{self, Error as CatalogError},
+        catalog_io::{BlockDevice, Error as IoError, Volume},
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum Kind {
+        InvalidMedia,
+        DeviceIo,
+        RecoveryRequired,
+        Refused,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct MountError {
+        pub phase: &'static str,
+        pub kind: Kind,
+    }
+
+    fn classify_io<E>(error: IoError<E>, media: bool) -> Kind {
+        match error {
+            IoError::Io(_) => Kind::DeviceIo,
+            IoError::Uncertain | IoError::Changed => Kind::RecoveryRequired,
+            IoError::Nonblank if media => Kind::InvalidMedia,
+            IoError::Catalog(
+                CatalogError::Corrupt | CatalogError::Conflict | CatalogError::WrongVolume,
+            ) if media => Kind::InvalidMedia,
+            _ => Kind::Refused,
+        }
+    }
+
+    fn classify_service<E>(error: ServiceError<E>) -> Kind {
+        match error {
+            ServiceError::Storage(error) => classify_io(error, false),
+            ServiceError::RecoveryRequired => Kind::RecoveryRequired,
+            _ => Kind::Refused,
+        }
+    }
+
+    pub(super) fn mount<'a, B: BlockDevice>(
+        disk: &'a mut B,
+        mut stage: impl FnMut(&'static str),
+    ) -> Result<Service<'a, B>, MountError> {
+        let mut volume = Volume::new(disk);
+        stage("inspect catalog");
+        let fresh = match volume.catalog() {
+            Err(IoError::Catalog(catalog::Error::Unformatted)) => {
+                stage("format blank");
+                volume.format_blank().map_err(|error| MountError {
+                    phase: "format blank",
+                    kind: classify_io(error, true),
+                })?;
+                stage("format committed");
+                true
+            }
+            Ok(_) => {
+                stage("existing catalog");
+                false
+            }
+            Err(error) => {
+                return Err(MountError {
+                    phase: "inspect catalog",
+                    kind: classify_io(error, true),
+                })
+            }
+        };
+        let mut service = Service::new(volume).map_err(|error| MountError {
+            phase: "create service",
+            kind: classify_service(error),
+        })?;
+        if fresh {
+            for (phase, name, bytes) in [
+                ("seed Alpha", "Alpha", &b"ALPHA"[..]),
+                ("seed Beta", "Beta", &b"BETA"[..]),
+                ("seed Archive", "Archive", &[0x99; 513][..]),
+            ] {
+                stage(phase);
+                service.provision(name, bytes).map_err(|error| MountError {
+                    phase,
+                    kind: classify_service(error),
+                })?;
+            }
+            stage("seed committed");
+        }
+        Ok(service)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use sorveth_note::{catalog::Geometry, Slot, SLOT_SIZE};
+
+        struct Disk {
+            blocks: [Slot; 32],
+            writes: usize,
+            reads: usize,
+            flushes: usize,
+            fail_read: bool,
+            fail_flush: Option<usize>,
+        }
+        impl Disk {
+            fn blank() -> Self {
+                Self {
+                    blocks: [[0; SLOT_SIZE]; 32],
+                    writes: 0,
+                    reads: 0,
+                    flushes: 0,
+                    fail_read: false,
+                    fail_flush: None,
+                }
+            }
+        }
+        impl BlockDevice for Disk {
+            type Error = ();
+            fn geometry(&self) -> Geometry {
+                Geometry::new(*b"SORVETH-SPACE-01", 32).unwrap()
+            }
+            fn read_sector(&mut self, i: u32) -> Result<Slot, ()> {
+                self.reads += 1;
+                if self.fail_read {
+                    Err(())
+                } else {
+                    Ok(self.blocks[i as usize])
+                }
+            }
+            fn write_sector(&mut self, i: u32, bytes: &Slot) -> Result<(), ()> {
+                self.writes += 1;
+                self.blocks[i as usize] = *bytes;
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), ()> {
+                self.flushes += 1;
+                if self.fail_flush == Some(self.flushes) {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        #[test]
+        fn mount_refusal_classifies_phase_without_retrying_or_writing_foreign_media() {
+            let mut disk = Disk::blank();
+            disk.blocks[31][511] = 7;
+            assert_eq!(
+                mount(&mut disk, |_| {}).err(),
+                Some(MountError {
+                    phase: "format blank",
+                    kind: Kind::InvalidMedia,
+                })
+            );
+            assert_eq!(disk.writes, 0);
+            disk.blocks[0][0] = 7;
+            assert_eq!(
+                mount(&mut disk, |_| {}).err(),
+                Some(MountError {
+                    phase: "inspect catalog",
+                    kind: Kind::InvalidMedia,
+                })
+            );
+            assert_eq!(disk.writes, 0);
+            let mut disk = Disk::blank();
+            disk.fail_read = true;
+            assert_eq!(
+                mount(&mut disk, |_| {}).err(),
+                Some(MountError {
+                    phase: "inspect catalog",
+                    kind: Kind::DeviceIo,
+                })
+            );
+            assert_eq!(disk.writes, 0);
+            assert_eq!(disk.reads, 1);
+            let mut disk = Disk::blank();
+            // First flush is the blank metadata publication: the write may
+            // have completed even if the completion poll timed out.
+            disk.fail_flush = Some(1);
+            assert_eq!(
+                mount(&mut disk, |_| {}).err(),
+                Some(MountError {
+                    phase: "format blank",
+                    kind: Kind::RecoveryRequired,
+                })
+            );
+            assert_eq!(disk.writes, 1);
+            assert_eq!(disk.flushes, 1);
+            let mut disk = Disk::blank();
+            // Second flush is Alpha's data, third its metadata.
+            disk.fail_flush = Some(2);
+            assert_eq!(
+                mount(&mut disk, |_| {}).err(),
+                Some(MountError {
+                    phase: "seed Alpha",
+                    kind: Kind::DeviceIo,
+                })
+            );
+            assert_eq!(disk.writes, 2);
+            assert_eq!(disk.flushes, 2);
+            let mut disk = Disk::blank();
+            disk.fail_flush = Some(3);
+            assert_eq!(
+                mount(&mut disk, |_| {}).err(),
+                Some(MountError {
+                    phase: "seed Alpha",
+                    kind: Kind::RecoveryRequired,
+                })
+            );
+            assert_eq!(disk.writes, 3);
+            assert_eq!(disk.flushes, 3);
+        }
+
+        #[test]
+        fn fresh_seed_then_existing_catalog_is_read_only() {
+            let mut disk = Disk::blank();
+            let mut stages = [""; 8];
+            let mut count = 0;
+            let mut service = mount(&mut disk, |phase| {
+                stages[count] = phase;
+                count += 1;
+            })
+            .unwrap();
+            let catalog = service.inventory().unwrap();
+            assert_eq!(catalog.generation(), 4);
+            assert_eq!(catalog.files().count(), 3);
+            assert_eq!(
+                &stages[..count],
+                &[
+                    "inspect catalog",
+                    "format blank",
+                    "format committed",
+                    "seed Alpha",
+                    "seed Beta",
+                    "seed Archive",
+                    "seed committed",
+                ]
+            );
+            drop(service);
+            let writes = disk.writes;
+            let mut service = mount(&mut disk, |_| {}).unwrap();
+            assert_eq!(service.inventory().unwrap(), catalog);
+            drop(service);
+            assert_eq!(disk.writes, writes);
+        }
+    }
+}
+
 // Independent GUI fixture; an unknown disk or nonblank unformatted media
 // never becomes a catalog. The fixed seed names belong only to the QEMU
 // test disk; a valid existing catalog is opened without provisioning.
@@ -1092,11 +1343,8 @@ pub(crate) fn catalog_space_run(
     fb: &sorveth_abi::FramebufferInfo,
     board: crate::space::ClientFrame,
 ) -> ! {
-    use crate::catalog_service::Service;
-    use sorveth_note::{
-        catalog::{self, Geometry},
-        catalog_io::{self, Volume},
-    };
+    use sorveth_note::catalog::Geometry;
+    use space_mount::Kind;
     const SERIAL: &[u8; 20] = b"SVSPACE-CATALOG-ONLY";
     fn bind() -> Result<CatalogDisk, Failure> {
         let disk = unsafe { Disk::bind_serial(SERIAL) }?;
@@ -1112,40 +1360,48 @@ pub(crate) fn catalog_space_run(
             unsafe { out8(0xf4, 0x11) };
             crate::halt_forever();
         }
-        Err(_) => crate::halt_forever(),
-    };
-    fn mount(disk: &mut CatalogDisk) -> Result<Service<'_, CatalogDisk>, Failure> {
-        let mut volume = Volume::new(disk);
-        let fresh = match volume.catalog() {
-            Err(catalog_io::Error::Catalog(catalog::Error::Unformatted)) => {
-                volume.format_blank().map_err(|_| Failure::Record)?;
-                true
-            }
-            Ok(_) => false,
-            _ => return Err(Failure::Record),
-        };
-        let mut service = Service::new(volume).map_err(|_| Failure::Record)?;
-        if fresh {
-            for (name, bytes) in [
-                ("Alpha", &b"ALPHA"[..]),
-                ("Beta", &b"BETA"[..]),
-                ("Archive", &[0x99; 513][..]),
-            ] {
-                service
-                    .provision(name, bytes)
-                    .map_err(|_| Failure::Record)?;
-            }
+        Err(_) => {
+            crate::serial::write_line("SORVETH CATALOG SPACE: startup failed device binding");
+            unsafe { out8(0xf4, 0x13) };
+            crate::halt_forever();
         }
-        Ok(service)
-    }
-    match mount(&mut disk) {
+    };
+    match space_mount::mount(&mut disk, |phase| {
+        crate::serial::write("SORVETH CATALOG SPACE: mount phase=");
+        crate::serial::write_line(phase);
+    }) {
         Ok(mut service) => {
             crate::serial::write_line("SORVETH CATALOG SPACE: volume ready");
             crate::space::run(fb, board, &mut service)
         }
-        Err(_) => {
-            crate::serial::write_line("SORVETH CATALOG SPACE: refused invalid or nonblank volume");
-            unsafe { out8(0xf4, 0x12) };
+        Err(error) => {
+            crate::serial::write("SORVETH CATALOG SPACE: failed phase=");
+            crate::serial::write_line(error.phase);
+            let code = match error.kind {
+                Kind::InvalidMedia => {
+                    crate::serial::write_line(
+                        "SORVETH CATALOG SPACE: refused invalid or nonblank volume",
+                    );
+                    0x12
+                }
+                Kind::DeviceIo => {
+                    crate::serial::write_line("SORVETH CATALOG SPACE: startup failed device IO");
+                    0x13
+                }
+                Kind::RecoveryRequired => {
+                    crate::serial::write_line(
+                        "SORVETH CATALOG SPACE: startup failed recovery required",
+                    );
+                    0x14
+                }
+                Kind::Refused => {
+                    crate::serial::write_line(
+                        "SORVETH CATALOG SPACE: startup failed catalog refused",
+                    );
+                    0x15
+                }
+            };
+            unsafe { out8(0xf4, code) };
             crate::halt_forever();
         }
     }

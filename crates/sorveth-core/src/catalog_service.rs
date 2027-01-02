@@ -13,7 +13,7 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const FILE_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::MANAGE);
 // Bounded first broker request; the on-disk catalog itself supports larger
 // files. No truncation or partial updates at this service boundary.
-const MAX_REQUEST: usize = 64 * 1024;
+pub(crate) const MAX_REQUEST: usize = 64 * 1024;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Error<E> {

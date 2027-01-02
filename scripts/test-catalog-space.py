@@ -270,20 +270,29 @@ def copy_browser(frame,title,files):
         if row>=len(files):
             glyphs(frame,"EMPTY",x+20,top,1,TEXT)
             continue
-        name,identity=files[row]
+        name,identity,size=files[row]
         glyphs(frame,name,x+20,top,1,TEXT)
         glyphs(frame,"ID",x+20,top+9,1,MINT)
         glyphs(frame,str(identity),x+38,top+9,1,TEXT)
         hint="COPY FILE" if title=="COPY FILES" else ("TOO LARGE" if identity in (3,5) else "OPEN NOTE")
         glyphs(frame,hint,x+112,top+9,1,MINT)
+        glyphs(frame,"B",x+184,top+9,1,MINT)
+        glyphs(frame,str(size),x+196,top+9,1,TEXT)
 
 
 def copying(mode,key,capture,output,cmd):
-    original=[("Alpha",1),("Beta",2),("Archive",3)]
+    original=[("Alpha",1,5),("Beta",2,4),("Archive",3,513)]
     def browser(name,title,files):
         capture(name,lambda f: copy_browser(f,title,files))
     def dialog(name,typed,status,chosen):
-        capture(name,lambda f: check_name_dialog(f,"COPY FILE",typed,status,chosen))
+        def witness(f):
+            check_name_dialog(f,"COPY FILE",typed,status,chosen)
+            w,h,_=f
+            x,y=w//4+26,h//4
+            size=next(size for label,identity,size in original if (label,identity)==chosen)
+            glyphs(f,"BYTES",x+104,y+43,1,MINT)
+            glyphs(f,str(size),x+140,y+43,1,TEXT)
+        capture(name,witness)
     def letters(word):
         for ch in word.lower():
             key(ch,"name edited")
@@ -312,14 +321,14 @@ def copying(mode,key,capture,output,cmd):
         dialog("copy-confirm","BACKUP","ENTER TO CONFIRM",("Alpha",1))
         key("ret","file copied")
         key("f12","copy browser opened")
-        browser("copy-backup-listed","COPY FILES",original+[("BACKUP",4)])
+        browser("copy-backup-listed","COPY FILES",original+[("BACKUP",4,5)])
         key("2","copy dialog opened")
         letters("BACKUP")
         key("ret","name refused")
         dialog("copy-duplicate-refused","BACKUP","NAME EXISTS",("Beta",2))
         key("esc","name cancelled")
         key("f7","browser opened")
-        browser("copied-files","SAVED FILES",original+[("BACKUP",4)])
+        browser("copied-files","SAVED FILES",original+[("BACKUP",4,5)])
         key("4","native note opened")
         capture("copied-note",lambda f: check_note(f,"BACKUP","ALPHA","LOADED FROM DISK"))
         key("x","native edit")
@@ -331,7 +340,7 @@ def copying(mode,key,capture,output,cmd):
         letters("ARCHIVE2")
         dialog("copy-binary-confirm","ARCHIVE2","ENTER TO CONFIRM",("Archive",3))
         key("ret","file copied")
-    files=original+[("BACKUP",4),("ARCHIVE2",5)]
+    files=original+[("BACKUP",4,6),("ARCHIVE2",5,513)]
     key("f7","browser opened")
     browser("all-copy-identities","SAVED FILES",files)
     key("1","native note opened")
@@ -348,6 +357,20 @@ def copying(mode,key,capture,output,cmd):
     assert data.count(MARK+"file copied")==2*int(mode=="copy-first")
     assert data.count("SORVETH NOTE SERVICE: save authorized")==int(mode=="copy-first")
     cmd("quit")
+
+
+def startup_ready(serial_text):
+    # A fatal mount refusal is not a generic readiness timeout. Report the
+    # last exact phase and reason without waiting for input on an exited VM.
+    lines=serial_text.splitlines()
+    failed=[line for line in lines if line.startswith(MARK+("startup failed")) or
+            line in (MARK+"refused wrong device",MARK+"refused invalid or nonblank volume")]
+    if failed:
+        phases=[line for line in lines if line.startswith(MARK+"failed phase=")]
+        ata=[line for line in lines if line.startswith("SORVETH NOTE ATA: ")]
+        detail="; ".join(phases[-1:]+ata[-1:]+failed[-1:])
+        raise RuntimeError("Catalog guest startup refused: "+detail)
+    return ("SORVETH SPACE PROBE: ready" in lines and MARK+"volume ready" in lines)
 
 
 def main(folder, mode):
@@ -388,8 +411,7 @@ def main(folder, mode):
                 space.save_png(path, folder/(name+".png"))
                 return frame
             cmd("qmp_capabilities")
-            wait("SORVETH SPACE PROBE: ready")
-            wait(MARK+"volume ready")
+            space.until(lambda: startup_ready(output()), 60)
             if mode.startswith("management-"):
                 management(mode,key,capture,output,cmd)
                 return
@@ -471,5 +493,26 @@ def main(folder, mode):
             cmd("quit")
 
 
+def test_startup_ready():
+    ready="SORVETH SPACE PROBE: ready\n"+MARK+"volume ready\n"
+    assert startup_ready(ready)
+    assert not startup_ready("SORVETH SPACE PROBE: ready\n")
+    for refusal in ("refused wrong device","refused invalid or nonblank volume",
+                    "startup failed device IO","startup failed recovery required",
+                    "startup failed catalog refused","startup failed device binding"):
+        try:
+            startup_ready(MARK+"failed phase=seed Alpha\n"+
+                "SORVETH NOTE ATA: flush completion timeout expected idle status=0xc0\n"+
+                MARK+refusal+"\n")
+        except RuntimeError as error:
+            assert refusal in str(error) and "seed Alpha" in str(error) and "0xc0" in str(error)
+        else:
+            raise AssertionError("Fatal fixture startup was not rejected")
+    print("Catalog startup classification replay: PASS")
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]),sys.argv[2])
+    if sys.argv[1:]==["--test-startup-ready"]:
+        test_startup_ready()
+    else:
+        main(Path(sys.argv[1]),sys.argv[2])

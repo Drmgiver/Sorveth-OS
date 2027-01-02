@@ -3,6 +3,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Default invocation still runs every route. CI uses independent runners
+# for the established suite and copy-only fixture, then an aggregate gate.
+if [[ "$#" -gt 1 ]]; then
+  echo 'Usage: smoke-catalog-space.sh [--copy-only|--without-copy]' >&2
+  exit 2
+fi
+mode="${1:-all}"
+case "$mode" in
+  all|--copy-only|--without-copy) ;;
+  *) echo "Unknown catalog Space route: $mode" >&2; exit 2 ;;
+esac
+
 for program in cargo qemu-system-x86_64 python3 timeout; do
   command -v "$program" >/dev/null 2>&1 || {
     echo "Missing prerequisite: $program" >&2
@@ -27,6 +39,7 @@ if [[ ! -f "$CODE" || ! -f "$VARS" ]]; then
   exit 1
 fi
 
+python3 scripts/test-catalog-space.py --test-startup-ready
 cargo build -p sorveth-boot --release --target x86_64-unknown-uefi --features qemu-catalog-space
 TMP="$(mktemp -d)"
 QEMU_PID=""
@@ -89,6 +102,7 @@ boot() {
   sed -i 's/\r$//' "$dir/serial.log"
 }
 
+if [[ "$mode" != --copy-only ]]; then
 boot first "$TMP/data.img" SVSPACE-CATALOG-ONLY 0
 # Independent oracle checks two catalogs and every data and unused byte.
 python3 - "$TMP/data.img" <<'PYVERIFY'
@@ -186,6 +200,9 @@ sha256sum "$TMP/deletion.img" > "$TMP/deletion.sha"
 boot deletion-restart "$TMP/deletion.img" SVSPACE-CATALOG-ONLY 0
 sha256sum -c "$TMP/deletion.sha"
 echo 'Native explicit deletion and independent cold boot verified'
+fi
+
+if [[ "$mode" != --without-copy ]]; then
 
 # Copy both a small note and a multi-sector binary (not openable by Notes).
 # Verify separate extents, source invariance, edit of the copy only, and
@@ -219,3 +236,4 @@ sha256sum "$TMP/copy.img" > "$TMP/copy.sha"
 boot copy-restart "$TMP/copy.img" SVSPACE-CATALOG-ONLY 0
 sha256sum -c "$TMP/copy.sha"
 echo 'Native file copy, independent edit, binary preservation and cold boot verified'
+fi
