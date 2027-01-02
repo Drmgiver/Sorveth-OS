@@ -293,6 +293,61 @@ pub fn open(g: Geometry, slots: &[Slot; 2]) -> Result<Catalog, Error> {
     current(g, slots).map(|(_, c, _)| c)
 }
 
+/// Metadata-only space accounting. Counts exclude the two catalog sectors;
+/// previous-only extents remain reserved until another publication replaces
+/// that snapshot. Neither free sectors nor the largest run confer authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Usage {
+    pub files: u32,
+    pub data_sectors: u32,
+    pub live_sectors: u32,
+    pub previous_only: u32,
+    pub free_sectors: u32,
+    pub largest_run: u32,
+    pub valid_slots: u32,
+}
+
+pub fn usage(g: Geometry, slots: &[Slot; 2]) -> Result<(Catalog, Usage), Error> {
+    let (_, c, previous) = current(g, slots)?;
+    let live = c.files().map(|f| f.sectors()).sum::<u32>();
+    let mut extents = [(0u32, 0u32); MAX_FILES * 2];
+    let mut count = 0;
+    for f in c.files().chain(previous.iter().flat_map(|p| p.files())) {
+        if !f.is_empty() {
+            extents[count] = (f.start(), f.start() + f.sectors());
+            count += 1;
+        }
+    }
+    // Sort only the bounded validated extents. Union overlaps across
+    // snapshots (including identical extents) rather than counting twice.
+    extents[..count].sort_unstable();
+    let mut cursor = FIRST_DATA;
+    let mut free = 0;
+    let mut largest = 0;
+    for &(start, end) in &extents[..count] {
+        let gap = start.saturating_sub(cursor);
+        free += gap;
+        largest = largest.max(gap);
+        cursor = cursor.max(end);
+    }
+    let tail = g.sectors - cursor;
+    free += tail;
+    largest = largest.max(tail);
+    let data = g.sectors - FIRST_DATA;
+    Ok((
+        c,
+        Usage {
+            files: c.files().count() as u32,
+            data_sectors: data,
+            live_sectors: live,
+            previous_only: data - free - live,
+            free_sectors: free,
+            largest_run: largest,
+            valid_slots: 1 + u32::from(previous.is_some()),
+        },
+    ))
+}
+
 /// Only a caller explicitly authorized to initialize a dedicated blank device
 /// may execute this plan. Blank metadata alone does not prove the device is empty.
 pub fn format(g: Geometry, slots: &[Slot; 2]) -> Result<Plan, Error> {
@@ -469,6 +524,61 @@ mod tests {
             assert_eq!(&disk[f.start as usize + i][..chunk.len()], chunk);
         }
         assert_eq!(f.verify(bytes), Ok(()));
+    }
+
+    #[test]
+    fn usage_excludes_both_snapshots_and_counts_fragmentation() {
+        let g = geometry(12);
+        let mut slots = formatted(g);
+        assert_eq!(
+            usage(g, &slots).unwrap().1,
+            Usage {
+                files: 0,
+                data_sectors: 10,
+                live_sectors: 0,
+                previous_only: 0,
+                free_sectors: 10,
+                largest_run: 10,
+                valid_slots: 1,
+            }
+        );
+        let p = put(g, &slots, None, "A", &[1; 513]).unwrap();
+        commit(&mut slots, p);
+        let p = put(g, &slots, None, "B", &[2; 513]).unwrap();
+        commit(&mut slots, p);
+        let p = put(g, &slots, Some(1), "A", &[3; 1]).unwrap();
+        commit(&mut slots, p);
+        assert_eq!(
+            usage(g, &slots).unwrap().1,
+            Usage {
+                files: 2,
+                data_sectors: 10,
+                live_sectors: 3,
+                previous_only: 2,
+                free_sectors: 5,
+                largest_run: 5,
+                valid_slots: 2,
+            }
+        );
+        let p = put(g, &slots, None, "Empty", &[]).unwrap();
+        commit(&mut slots, p);
+        assert_eq!(
+            usage(g, &slots).unwrap().1,
+            Usage {
+                files: 3,
+                data_sectors: 10,
+                live_sectors: 3,
+                previous_only: 0,
+                free_sectors: 7,
+                largest_run: 5,
+                valid_slots: 2,
+            }
+        );
+        assert_eq!(
+            put(g, &slots, None, "Too big", &[0; 6 * 512]),
+            Err(Error::NoSpace)
+        );
+        assert!(put(g, &slots, None, "Fits", &[0; 5 * 512]).is_ok());
     }
 
     #[test]

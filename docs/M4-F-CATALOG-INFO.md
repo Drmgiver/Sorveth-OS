@@ -39,5 +39,8 @@ boot uses a disposable clone of the exact oracle-verified copy disk
 with one altered payload byte and another file's altered padding.
 It must show both data failures and an unaffected note's successful
 check, with no app session or mutation and the entire damaged disk
-digest unchanged. This guest route is staged, not yet native-verified.
+digest unchanged. This guest route passed on the exact source 6d06cbf0bb8672c3a4ddee96b95ce0e517c2f722
+(run 53259926295, all five jobs passed). The verified copy artifact
+18450636226 independently replayed nine live file-info PPM frames,
+including both altered files' failures and the unaffected note.
 This is not a filesystem-wide scan, data recovery, or hardware test.

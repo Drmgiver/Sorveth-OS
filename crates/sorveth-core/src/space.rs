@@ -48,6 +48,8 @@ enum Action {
     CopyFile,
     #[cfg(feature = "qemu-catalog-space")]
     FileInfo,
+    #[cfg(feature = "qemu-catalog-space")]
+    StorageInfo,
     #[cfg(feature = "qemu-note-editor")]
     CreateNote(DocumentId),
 }
@@ -343,7 +345,7 @@ impl Scene {
             Action::CloseFocused => self.close_focused(),
             Action::AdvanceBoard | Action::OpenBoard => {}
             #[cfg(feature = "qemu-catalog-space")]
-            Action::DeleteFile | Action::CopyFile | Action::FileInfo => {}
+            Action::DeleteFile | Action::CopyFile | Action::FileInfo | Action::StorageInfo => {}
             #[cfg(feature = "qemu-note-editor")]
             Action::OpenNote(_)
             | Action::NoteChar(_)
@@ -401,7 +403,10 @@ impl Scene {
         let y = (y as i32 + event.dy).clamp(0, h as i32 - 1) as u32;
         self.pointer = Some((x, y));
         #[cfg(feature = "qemu-catalog-space")]
-        if self.catalog.name_dialog.is_some() || self.catalog.info_dialog.is_some() {
+        if self.catalog.name_dialog.is_some()
+            || self.catalog.info_dialog.is_some()
+            || self.catalog.storage_dialog.is_some()
+        {
             self.pressed = event.left;
             self.drag = None;
             return None;
@@ -500,6 +505,9 @@ impl Scene {
                 surface.text(16, height - 94, "F2 SAVE", 1, FOCUSED);
                 surface.text(16, height - 46, "F3 DISCARD", 1, TEXT);
             } else if self.catalog.note.is_none() {
+                if height >= 390 {
+                    surface.text(16, height - 222, "F10 STORAGE", 1, FOCUSED);
+                }
                 surface.text(16, height - 206, "F9 FILE INFO", 1, FOCUSED);
                 surface.text(16, height - 190, "F12 COPY FILE", 1, FOCUSED);
                 surface.text(16, height - 174, "F11 DELETE FILE", 1, FOCUSED);
@@ -660,6 +668,10 @@ impl Scene {
         if let Some(dialog) = &self.catalog.info_dialog {
             dialog.draw(width, height, surface);
         }
+        #[cfg(feature = "qemu-catalog-space")]
+        if let Some(dialog) = &self.catalog.storage_dialog {
+            dialog.draw(width, height, surface);
+        }
         if let Some((x, y)) = self.pointer {
             surface.rect(x, y, 3, 12, TEXT);
             surface.rect(x, y, 9, 3, TEXT);
@@ -786,6 +798,10 @@ impl Keyboard {
         #[cfg(feature = "qemu-catalog-space")]
         if !self.browsing && byte == if self.translated { 0x43 } else { 0x01 } {
             return Some(Action::FileInfo);
+        }
+        #[cfg(feature = "qemu-catalog-space")]
+        if !self.browsing && byte == if self.translated { 0x44 } else { 0x09 } {
+            return Some(Action::StorageInfo);
         }
         #[cfg(feature = "qemu-catalog-space")]
         if self.browsing {
@@ -1652,6 +1668,14 @@ mod tests {
                 assert_eq!(keyboard.feed(0xf0), None);
                 assert_eq!(keyboard.feed(f9), None);
             }
+            let f10 = if translated { 0x44 } else { 0x09 };
+            assert_eq!(keyboard.feed(f10), Some(Action::StorageInfo));
+            if translated {
+                assert_eq!(keyboard.feed(f10 | 0x80), None);
+            } else {
+                assert_eq!(keyboard.feed(0xf0), None);
+                assert_eq!(keyboard.feed(f10), None);
+            }
             keyboard.browsing = true;
             assert_eq!(
                 keyboard.feed(if translated { 0x03 } else { 0x1e }),
@@ -1661,6 +1685,7 @@ mod tests {
                 keyboard.feed(if translated { 0x43 } else { 0x01 }),
                 Some(Action::BrowseRow(2))
             );
+            assert_eq!(keyboard.feed(f10), Some(Action::BrowseRow(3)));
         }
     }
 

@@ -294,6 +294,22 @@ def check_file_info(frame, name, identity, size, integrity="CHECKSUM OK"):
     glyphs(frame,"ESC CLOSE",x+8,y+107,1,TEXT)
 
 
+def check_storage(frame, files, live, previous, free, largest, slots=2):
+    w,h,_=frame
+    x,y=w//4+26,h//4
+    glyphs(frame,"STORAGE",x+8,y+8,2,MINT)
+    for row,(label,value) in enumerate([
+        ("FILES",files),("DATA SECTORS",4094),("LIVE SECTORS",live),
+        ("PREVIOUS ONLY",previous),("FREE SECTORS",free),
+        ("LARGEST RUN",largest),("VALID SLOTS",slots)]):
+        top=y+29+row*13
+        glyphs(frame,label,x+8,top,1,MINT)
+        glyphs(frame,str(value),x+112,top,1,TEXT)
+    glyphs(frame,"OF 8",x+130,y+29,1,TEXT)
+    glyphs(frame,"512 BYTES PER SECTOR",x+8,y+121,1,TEXT)
+    glyphs(frame,"ESC CLOSE",x+8,y+135,1,TEXT)
+
+
 def copying(mode,key,capture,output,cmd):
     original=[("Alpha",1,5),("Beta",2,4),("Archive",3,513)]
     def browser(name,title,files):
@@ -311,6 +327,12 @@ def copying(mode,key,capture,output,cmd):
         for ch in word.lower():
             key(ch,"name edited")
     if mode=="copy-first":
+        key("f10","storage opened")
+        capture("storage-original",lambda f: check_storage(f,3,4,0,4090,4090))
+        key("f4","storage input ignored")
+        key("f12","storage input ignored")
+        capture("storage-modal-unchanged",lambda f: check_storage(f,3,4,0,4090,4090))
+        key("esc","storage closed")
         key("f9","info browser opened")
         browser("info-original-list","FILE INFO",original)
         key("8","empty row refused")
@@ -323,6 +345,8 @@ def copying(mode,key,capture,output,cmd):
         key("f7","browser opened")
         key("1","native note opened")
         key("x","native edit")
+        key("f10","browse refused active note")
+        capture("storage-active-refused",lambda f: check_note(f,"Alpha","ALPHAX","CLOSE NOTE FIRST"))
         key("f9","browse refused active note")
         capture("info-active-refused",lambda f: check_note(f,"Alpha","ALPHAX","CLOSE NOTE FIRST"))
         key("f12","browse refused active note")
@@ -360,12 +384,18 @@ def copying(mode,key,capture,output,cmd):
         key("f2","saved")
         capture("copy-independently-saved",lambda f: check_note(f,"BACKUP","ALPHAX","SAVED TO DISK"))
         key("esc","note closed")
+        key("f10","storage opened")
+        capture("storage-reserved",lambda f: check_storage(f,4,5,1,4088,4088))
+        key("esc","storage closed")
         key("f12","copy browser opened")
         key("3","copy dialog opened")
         letters("ARCHIVE2")
         dialog("copy-binary-confirm","ARCHIVE2","ENTER TO CONFIRM",("Archive",3))
         key("ret","file copied")
     files=original+[("BACKUP",4,6),("ARCHIVE2",5,513)]
+    key("f10","storage opened")
+    capture("storage-fragmented",lambda f: check_storage(f,5,7,0,4087,4086))
+    key("esc","storage closed")
     key("f9","info browser opened")
     browser("info-copied-list","FILE INFO",files)
     key("5","info opened")
@@ -389,6 +419,8 @@ def copying(mode,key,capture,output,cmd):
     for mark in ("SORVETH NOTE SESSION: created","SORVETH NOTE SESSION: retired",MARK+"native root reclaimed"):
         assert data.count(mark)==expected,(mark,data.count(mark))
     assert data.count(MARK+"file copied")==2*int(mode=="copy-first")
+    assert data.count(MARK+"storage opened")==1+2*int(mode=="copy-first")
+    assert data.count(MARK+"storage closed")==1+2*int(mode=="copy-first")
     assert data.count(MARK+"info opened")==2+int(mode=="copy-first")
     assert data.count(MARK+"info closed")==2+int(mode=="copy-first")
     assert data.count("SORVETH NOTE SERVICE: save authorized")==int(mode=="copy-first")
@@ -397,6 +429,10 @@ def copying(mode,key,capture,output,cmd):
 
 def corrupt_info(key,capture,output,cmd):
     files=[("Alpha",1,5),("Beta",2,4),("Archive",3,513),("BACKUP",4,6),("ARCHIVE2",5,513)]
+    # Capacity is metadata-only even when file payloads are damaged.
+    key("f10","storage opened")
+    capture("storage-corrupt-payload",lambda f: check_storage(f,5,7,0,4087,4086))
+    key("esc","storage closed")
     for row,name,identity,size,status in [
         (3,"Archive",3,513,"DATA CHECK FAILED"),
         (5,"ARCHIVE2",5,513,"DATA CHECK FAILED"),
@@ -435,7 +471,7 @@ def startup_ready(serial_text):
 # negative probes still require their exact expected event and pixels.
 SUCCESS_MUTATIONS = {"saved": "save refused", "file created": "name refused",
                      "file renamed": "name refused", "file copied": "name refused",
-                     "file deleted": "name refused"}
+                     "file deleted": "name refused", "storage opened": "storage refused"}
 
 
 def action_ready(serial_text, expected):

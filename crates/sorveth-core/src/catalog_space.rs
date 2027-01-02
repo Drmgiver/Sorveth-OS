@@ -206,6 +206,46 @@ impl Browser {
     }
 }
 
+pub(super) struct StorageDialog {
+    usage: sorveth_note::catalog::Usage,
+}
+
+impl StorageDialog {
+    pub(super) fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
+        let (x, y, w) = Browser::frame(width, height);
+        let h = 149;
+        surface.rect(x, y, w, h, FOCUSED);
+        surface.rect(x + 2, y + 2, w - 4, h - 4, INK);
+        surface.text(x + 8, y + 8, "STORAGE", 2, FOCUSED);
+        let rows = [
+            ("FILES", self.usage.files),
+            ("DATA SECTORS", self.usage.data_sectors),
+            ("LIVE SECTORS", self.usage.live_sectors),
+            ("PREVIOUS ONLY", self.usage.previous_only),
+            ("FREE SECTORS", self.usage.free_sectors),
+            ("LARGEST RUN", self.usage.largest_run),
+            ("VALID SLOTS", self.usage.valid_slots),
+        ];
+        for (row, (label, value)) in rows.into_iter().enumerate() {
+            let top = y + 29 + row as u32 * 13;
+            surface.text(x + 8, top, label, 1, FOCUSED);
+            let (digits, start) = decimal(value);
+            surface.text(
+                x + 112,
+                top,
+                core::str::from_utf8(&digits[start..]).unwrap(),
+                1,
+                TEXT,
+            );
+            if row == 0 {
+                surface.text(x + 130, top, "OF 8", 1, TEXT);
+            }
+        }
+        surface.text(x + 8, y + 121, "512 BYTES PER SECTOR", 1, TEXT);
+        surface.text(x + 8, y + 135, "ESC CLOSE", 1, TEXT);
+    }
+}
+
 // This modal contains only the trusted metadata and integrity result.
 // It has no handle, mutation action, extent, or app session.
 pub(super) struct InfoDialog {
@@ -589,6 +629,7 @@ pub(super) struct View {
     pub(super) browser: Option<Browser>,
     pub(super) name_dialog: Option<NameDialog>,
     pub(super) info_dialog: Option<InfoDialog>,
+    pub(super) storage_dialog: Option<StorageDialog>,
     pub(super) note: Option<NoteView>,
     pub(super) status: &'static str,
 }
@@ -738,6 +779,15 @@ impl Controller {
         service: &mut Service<'_, B>,
         action: Action,
     ) -> bool {
+        if scene.catalog.storage_dialog.is_some() {
+            if action == Action::CloseFocused {
+                scene.catalog.storage_dialog = None;
+                Self::status(scene, "", "SORVETH CATALOG SPACE: storage closed");
+            } else {
+                crate::serial::write_line("SORVETH CATALOG SPACE: storage input ignored");
+            }
+            return true;
+        }
         if scene.catalog.info_dialog.is_some() {
             if action == Action::CloseFocused {
                 scene.catalog.info_dialog = None;
@@ -858,6 +908,30 @@ impl Controller {
             }
             return true;
         }
+        if action == Action::StorageInfo && scene.active == 0 {
+            if self.note.is_some() {
+                scene.focus[0] = 0;
+                Self::status(
+                    scene,
+                    "CLOSE NOTE FIRST",
+                    "SORVETH CATALOG SPACE: browse refused active note",
+                );
+            } else {
+                match service.usage() {
+                    Ok(usage) => {
+                        scene.drag = None;
+                        scene.catalog.storage_dialog = Some(StorageDialog { usage });
+                        crate::serial::write_line("SORVETH CATALOG SPACE: storage opened");
+                    }
+                    Err(error) => Self::status(
+                        scene,
+                        storage_status(error),
+                        "SORVETH CATALOG SPACE: storage refused",
+                    ),
+                }
+            }
+            return true;
+        }
         match action {
             Action::BrowseNew
             | Action::NoteRename
@@ -935,7 +1009,8 @@ impl Controller {
             | Action::RenameConfirm
             | Action::DeleteFile
             | Action::CopyFile
-            | Action::FileInfo => {}
+            | Action::FileInfo
+            | Action::StorageInfo => {}
             Action::NoteChar(_) | Action::NoteBackspace if scene.note_focused() => {
                 let note = self.note.as_mut().unwrap();
                 let event = match action {
@@ -1119,6 +1194,86 @@ mod tests {
         }
         dlg
     }
+    #[test]
+    fn storage_modal_fits_smallest_frame_and_consumes_pointer() {
+        struct Witness {
+            labels: usize,
+        }
+        impl Surface for Witness {
+            fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, _: u32) {
+                assert!(x + w <= 480 && y + h <= 320);
+            }
+            fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, _: u32) {
+                assert!(x + text.len() as u32 * 6 * scale <= 386 && y + 8 * scale <= 229);
+                self.labels += 1;
+            }
+        }
+        let dialog = StorageDialog {
+            usage: sorveth_note::catalog::Usage {
+                files: 8,
+                data_sectors: u32::MAX - 2,
+                live_sectors: 1,
+                previous_only: 1,
+                free_sectors: u32::MAX - 4,
+                largest_run: u32::MAX - 4,
+                valid_slots: 2,
+            },
+        };
+        let mut witness = Witness { labels: 0 };
+        dialog.draw(480, 320, &mut witness);
+        assert_eq!(witness.labels, 18);
+        let mut scene = Scene::default();
+        scene.catalog.storage_dialog = Some(dialog);
+        let active = scene.active;
+        assert_eq!(
+            scene.pointer_event(
+                super::super::PointerEvent {
+                    dx: 80,
+                    dy: 60,
+                    left: true
+                },
+                480,
+                320
+            ),
+            None
+        );
+        assert_eq!(scene.active, active);
+        assert!(scene.drag.is_none());
+    }
+
+    #[test]
+    fn storage_usage_is_read_only_and_counts_retained_extent() {
+        use sorveth_note::catalog_io::Volume;
+        let mut disk = TestDisk {
+            blocks: [[0; sorveth_note::SLOT_SIZE]; 32],
+            writes: 0,
+        };
+        let mut volume = Volume::new(&mut disk);
+        volume.format_blank().unwrap();
+        volume.put(None, "A", &[7; 513]).unwrap();
+        volume.put(Some(1), "A", &[8]).unwrap();
+        let baseline = disk.blocks;
+        let writes = disk.writes;
+        let mut service = Service::new(Volume::new(&mut disk)).unwrap();
+        for _ in 0..40 {
+            let usage = service.usage().unwrap();
+            assert_eq!(
+                (
+                    usage.files,
+                    usage.live_sectors,
+                    usage.previous_only,
+                    usage.free_sectors,
+                    usage.largest_run,
+                    usage.valid_slots
+                ),
+                (1, 1, 2, 27, 27, 2)
+            );
+        }
+        drop(service);
+        assert_eq!(disk.blocks, baseline);
+        assert_eq!(disk.writes, writes);
+    }
+
     #[test]
     fn file_info_checks_current_identity_and_retires_every_read_grant() {
         use sorveth_note::catalog_io::Volume;

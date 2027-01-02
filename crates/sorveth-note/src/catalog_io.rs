@@ -61,6 +61,16 @@ impl<'a, B: BlockDevice> Volume<'a, B> {
         Ok(catalog::open(self.geometry, &self.slots()?)?)
     }
 
+    /// Read only the two metadata sectors twice; do not read payloads.
+    pub fn usage(&mut self, expected: Catalog) -> Result<catalog::Usage, Error<B::Error>> {
+        let old = self.slots()?;
+        let (current, usage) = catalog::usage(self.geometry, &old)?;
+        if current != expected || self.slots()? != old {
+            return Err(Error::Changed);
+        }
+        Ok(usage)
+    }
+
     /// Explicit initialization only; scan the entire dedicated device rather
     /// than mistaking two blank metadata sectors for a blank volume.
     pub fn format_blank(&mut self) -> Result<Catalog, Error<B::Error>> {
@@ -310,6 +320,40 @@ mod tests {
         fn flush(&mut self) -> Result<(), ()> {
             self.step()
         }
+    }
+
+    #[test]
+    fn usage_reads_metadata_only_and_refuses_stale_or_failed_reads() {
+        let mut d = Mock::new();
+        let mut v = Volume::new(&mut d);
+        let empty = v.format_blank().unwrap();
+        let loaded = v.put(None, "A", &[1; 513]).unwrap();
+        let baseline = d.disk;
+        let writes = d.count;
+        d.calls = 0;
+        let usage = Volume::new(&mut d).usage(loaded).unwrap();
+        assert_eq!(
+            (usage.files, usage.live_sectors, usage.valid_slots),
+            (1, 2, 2)
+        );
+        assert_eq!(d.calls, 4);
+        for failed in 1..=4 {
+            d.calls = 0;
+            d.fail = Some(failed);
+            assert_eq!(Volume::new(&mut d).usage(loaded), Err(Error::Io(())));
+        }
+        d.fail = None;
+        assert_eq!(Volume::new(&mut d).usage(empty), Err(Error::Changed));
+        assert_eq!(d.disk, baseline);
+        assert_eq!(d.count, writes);
+        // Current is intact, but the older metadata checksum is damaged.
+        d.disk[0][44] ^= 1;
+        let damaged = d.disk;
+        let usage = Volume::new(&mut d).usage(loaded).unwrap();
+        assert_eq!(usage.valid_slots, 1);
+        assert_eq!(usage.live_sectors, 2);
+        assert_eq!(d.disk, damaged);
+        assert_eq!(d.count, writes);
     }
 
     #[test]

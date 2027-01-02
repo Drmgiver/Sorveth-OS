@@ -124,6 +124,17 @@ impl<'a, B: BlockDevice> Service<'a, B> {
         self.observed_catalog()
     }
 
+    /// Trusted volume accounting; never exposes an extent or grant to apps.
+    #[cfg(feature = "qemu-catalog-space")]
+    pub(crate) fn usage(&mut self) -> Result<sorveth_note::catalog::Usage, Error<B::Error>> {
+        let expected = self.observed_catalog()?;
+        let usage = self.volume.usage(expected)?;
+        if self.observed_catalog()? != expected {
+            return Err(Error::Stale);
+        }
+        Ok(usage)
+    }
+
     /// Supervisor explicitly creates a file. No automatic grant or format.
     pub(crate) fn provision(&mut self, name: &str, bytes: &[u8]) -> Result<u32, Error<B::Error>> {
         self.ready()?;
