@@ -222,14 +222,62 @@ impl Browser {
 
 pub(super) struct StorageDialog {
     usage: sorveth_note::catalog::Usage,
+    baseline: Catalog,
+    check: Option<Result<catalog_io::FileCheck, &'static str>>,
 }
 
 impl StorageDialog {
+    fn run_check<B: BlockDevice>(&mut self, service: &mut Service<'_, B>) -> bool {
+        if self.check.is_some() {
+            return false;
+        }
+        self.check = Some(
+            service
+                .check_files(self.baseline, self.usage)
+                .map_err(storage_status),
+        );
+        true
+    }
+
     pub(super) fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
         let (x, y, w) = Browser::frame(width, height);
         let h = 189;
         surface.rect(x, y, w, h, FOCUSED);
         surface.rect(x + 2, y + 2, w - 4, h - 4, INK);
+        if let Some(check) = self.check {
+            surface.text(x + 8, y + 8, "FILE CHECK", 2, FOCUSED);
+            match check {
+                Ok(result) => {
+                    for (row, (label, value)) in [
+                        ("CHECKSUM OK", result.checked_ok),
+                        ("DATA DAMAGED", result.damaged),
+                        ("TOO LARGE", result.skipped),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let top = y + 32 + row as u32 * 17;
+                        let (digits, start) = decimal(value);
+                        surface.text(x + 8, top, label, 1, FOCUSED);
+                        surface.text(
+                            x + 112,
+                            top,
+                            core::str::from_utf8(&digits[start..]).unwrap(),
+                            1,
+                            TEXT,
+                        );
+                    }
+                    surface.text(x + 8, y + 93, "LIVE FILES ONLY", 1, TEXT);
+                    surface.text(x + 8, y + 106, "NO REPAIR PERFORMED", 1, TEXT);
+                    if self.usage.recovery_read_only {
+                        surface.text(x + 8, y + 119, "RECOVERY READ ONLY", 1, TEXT);
+                    }
+                }
+                Err(status) => surface.text(x + 8, y + 32, status, 1, TEXT),
+            }
+            surface.text(x + 8, y + 175, "ESC CLOSE", 1, TEXT);
+            return;
+        }
         surface.text(x + 8, y + 8, "STORAGE", 2, FOCUSED);
         let rows = [
             ("FILES", self.usage.files),
@@ -290,7 +338,7 @@ impl StorageDialog {
             1,
             TEXT,
         );
-        surface.text(x + 8, y + 175, "ESC CLOSE", 1, TEXT);
+        surface.text(x + 8, y + 175, "ESC CLOSE   V CHECK FILES", 1, TEXT);
     }
 }
 
@@ -833,6 +881,13 @@ impl Controller {
             if action == Action::CloseFocused {
                 scene.catalog.storage_dialog = None;
                 Self::status(scene, "", "SORVETH CATALOG SPACE: storage closed");
+            } else if action == Action::NoteChar(b'V') {
+                let dialog = scene.catalog.storage_dialog.as_mut().unwrap();
+                if dialog.run_check(service) {
+                    crate::serial::write_line("SORVETH CATALOG SPACE: file check finished");
+                } else {
+                    crate::serial::write_line("SORVETH CATALOG SPACE: storage input ignored");
+                }
             } else {
                 crate::serial::write_line("SORVETH CATALOG SPACE: storage input ignored");
             }
@@ -967,10 +1022,17 @@ impl Controller {
                     "SORVETH CATALOG SPACE: browse refused active note",
                 );
             } else {
-                match service.usage() {
-                    Ok(usage) => {
+                match service
+                    .inventory()
+                    .and_then(|baseline| service.usage().map(|usage| (baseline, usage)))
+                {
+                    Ok((baseline, usage)) => {
                         scene.drag = None;
-                        scene.catalog.storage_dialog = Some(StorageDialog { usage });
+                        scene.catalog.storage_dialog = Some(StorageDialog {
+                            usage,
+                            baseline,
+                            check: None,
+                        });
                         crate::serial::write_line("SORVETH CATALOG SPACE: storage opened");
                     }
                     Err(error) => Self::status(
@@ -1276,7 +1338,14 @@ mod tests {
                 self.blank |= text == "BLANK";
             }
         }
+        let geometry = sorveth_note::catalog::Geometry::new([1; 16], 32).unwrap();
+        let mut slots = [[0; sorveth_note::SLOT_SIZE]; 2];
+        let plan = sorveth_note::catalog::format(geometry, &slots).unwrap();
+        slots[plan.index] = plan.metadata;
+        let baseline = sorveth_note::catalog::open(geometry, &slots).unwrap();
         let mut dialog = StorageDialog {
+            baseline,
+            check: None,
             usage: sorveth_note::catalog::Usage {
                 files: 8,
                 data_sectors: u32::MAX - 2,
@@ -1335,6 +1404,71 @@ mod tests {
         );
         assert_eq!(scene.active, active);
         assert!(scene.drag.is_none());
+    }
+
+    #[test]
+    fn explicit_file_check_is_modal_bounded_and_read_only() {
+        use sorveth_note::catalog_io::Volume;
+        let mut disk = TestDisk {
+            blocks: [[0; sorveth_note::SLOT_SIZE]; 32],
+            writes: 0,
+        };
+        let mut volume = Volume::new(&mut disk);
+        volume.format_blank().unwrap();
+        let mut service = Service::new(volume).unwrap();
+        service.provision("A", b"DATA").unwrap();
+        service.provision("EMPTY", &[]).unwrap();
+        let baseline = service.inventory().unwrap();
+        let usage = service.usage().unwrap();
+        let mut dialog = StorageDialog {
+            usage,
+            baseline,
+            check: None,
+        };
+        assert!(dialog.run_check(&mut service));
+        assert_eq!(
+            dialog.check,
+            Some(Ok(catalog_io::FileCheck {
+                checked_ok: 2,
+                damaged: 0,
+                skipped: 0,
+            }))
+        );
+        struct Witness {
+            bits: u32,
+        }
+        impl Surface for Witness {
+            fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, _: u32) {
+                assert!(x + w <= 480 && y + h <= 320);
+            }
+            fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, _: u32) {
+                assert!(x + text.len() as u32 * 6 * scale <= 386 && y + 8 * scale <= 269);
+                self.bits |= match text {
+                    "FILE CHECK" => 1,
+                    "CHECKSUM OK" => 2,
+                    "DATA DAMAGED" => 4,
+                    "TOO LARGE" => 8,
+                    "LIVE FILES ONLY" => 16,
+                    "NO REPAIR PERFORMED" => 32,
+                    "ESC CLOSE" => 64,
+                    _ => 0,
+                };
+            }
+        }
+        let mut witness = Witness { bits: 0 };
+        dialog.draw(480, 320, &mut witness);
+        assert_eq!(witness.bits, 127);
+        assert!(!dialog.run_check(&mut service));
+        assert_eq!(
+            dialog.check,
+            Some(Ok(catalog_io::FileCheck {
+                checked_ok: 2,
+                damaged: 0,
+                skipped: 0,
+            }))
+        );
+        drop(service);
+        assert_eq!(disk.writes, 4);
     }
 
     #[test]

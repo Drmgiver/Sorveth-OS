@@ -315,6 +315,21 @@ def check_storage(frame, files, live, previous, free, largest, slots=2, recovery
     glyphs(frame,"ESC CLOSE",x+8,y+175,1,TEXT)
 
 
+def check_file_scan(frame, good, damaged, skipped, recovery=False):
+    w,h,_=frame
+    x,y=w//4+26,h//4
+    glyphs(frame,"FILE CHECK",x+8,y+8,2,MINT)
+    for row,(label,value) in enumerate([("CHECKSUM OK",good),("DATA DAMAGED",damaged),("TOO LARGE",skipped)]):
+        top=y+32+row*17
+        glyphs(frame,label,x+8,top,1,MINT)
+        glyphs(frame,str(value),x+112,top,1,TEXT)
+    glyphs(frame,"LIVE FILES ONLY",x+8,y+93,1,TEXT)
+    glyphs(frame,"NO REPAIR PERFORMED",x+8,y+106,1,TEXT)
+    if recovery:
+        glyphs(frame,"RECOVERY READ ONLY",x+8,y+119,1,TEXT)
+    glyphs(frame,"ESC CLOSE",x+8,y+175,1,TEXT)
+
+
 def copying(mode,key,capture,output,cmd):
     original=[("Alpha",1,5),("Beta",2,4),("Archive",3,513)]
     def browser(name,title,files):
@@ -400,6 +415,11 @@ def copying(mode,key,capture,output,cmd):
     files=original+[("BACKUP",4,6),("ARCHIVE2",5,513)]
     key("f10","storage opened")
     capture("storage-fragmented",lambda f: check_storage(f,5,7,0,4087,4086))
+    key("v","file check finished")
+    capture("storage-fragmented-check",lambda f: check_file_scan(f,5,0,0))
+    key("f12","storage input ignored")
+    key("v","storage input ignored")
+    capture("storage-check-unchanged",lambda f: check_file_scan(f,5,0,0))
     key("esc","storage closed")
     key("f9","info browser opened")
     browser("info-copied-list","FILE INFO",files)
@@ -437,6 +457,8 @@ def corrupt_info(key,capture,output,cmd):
     # Capacity is metadata-only even when file payloads are damaged.
     key("f10","storage opened")
     capture("storage-corrupt-payload",lambda f: check_storage(f,5,7,0,4087,4086))
+    key("v","file check finished")
+    capture("storage-corrupt-payload-check",lambda f: check_file_scan(f,3,2,0))
     key("esc","storage closed")
     for row,name,identity,size,status in [
         (3,"Archive",3,513,"DATA CHECK FAILED"),
@@ -464,6 +486,8 @@ def degraded_metadata(key,capture,output,cmd):
     files=[("Alpha",1,5),("Beta",2,4),("Archive",3,513),("BACKUP",4,6)]
     key("f10","storage opened")
     capture("recovery-read-only",lambda f: check_storage(f,4,5,"UNKNOWN","UNKNOWN","UNKNOWN",1,True,("INVALID",6),1))
+    key("v","file check finished")
+    capture("recovery-read-only-check",lambda f: check_file_scan(f,4,0,0,True))
     key("esc","storage closed")
     key("f9","info browser opened")
     capture("recovery-files",lambda f: copy_browser(f,"FILE INFO",files))
@@ -508,6 +532,8 @@ def blank_metadata(key,capture,output,cmd):
     files=[("Alpha",1,5),("Beta",2,4),("Archive",3,513),("BACKUP",4,6),("ARCHIVE2",5,513)]
     key("f10","storage opened")
     capture("blank-alternate",lambda f: check_storage(f,5,7,"UNKNOWN","UNKNOWN","UNKNOWN",1,True,(7,"BLANK"),0))
+    key("v","file check finished")
+    capture("blank-alternate-check",lambda f: check_file_scan(f,5,0,0,True))
     key("esc","storage closed")
     key("f9","info browser opened")
     capture("blank-files",lambda f: copy_browser(f,"FILE INFO",files))

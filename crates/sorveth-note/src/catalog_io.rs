@@ -26,6 +26,14 @@ pub enum Error<E> {
     Uncertain,
 }
 
+/// Read-only results for the selected catalog, not a repair or authenticity proof.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FileCheck {
+    pub checked_ok: u32,
+    pub damaged: u32,
+    pub skipped: u32,
+}
+
 impl<E> From<catalog::Error> for Error<E> {
     fn from(error: catalog::Error) -> Self {
         Self::Catalog(error)
@@ -69,6 +77,40 @@ impl<'a, B: BlockDevice> Volume<'a, B> {
             return Err(Error::Changed);
         }
         Ok(usage)
+    }
+
+    /// Check all bounded live payloads against one exact metadata pair.
+    /// Oversized entries are reported, not silently treated as healthy.
+    /// I/O or metadata changes invalidate the entire report.
+    pub fn check_files(
+        &mut self,
+        expected: Catalog,
+        expected_usage: catalog::Usage,
+        max_bytes: usize,
+    ) -> Result<FileCheck, Error<B::Error>> {
+        let old = self.slots()?;
+        let (current, usage) = catalog::usage(self.geometry, &old)?;
+        if current != expected || usage != expected_usage {
+            return Err(Error::Changed);
+        }
+        let mut result = FileCheck::default();
+        for file in current.files() {
+            if file.len() as usize > max_bytes {
+                result.skipped += 1;
+                continue;
+            }
+            match self.verify_extent(*file) {
+                Ok(()) => result.checked_ok += 1,
+                Err(Error::DataMismatch | Error::Catalog(catalog::Error::BadData)) => {
+                    result.damaged += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if self.slots()? != old {
+            return Err(Error::Changed);
+        }
+        Ok(result)
     }
 
     /// Explicit initialization only; scan the entire dedicated device rather
@@ -366,6 +408,56 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(d.disk, damaged);
+        assert_eq!(d.count, writes);
+    }
+
+    #[test]
+    fn file_check_distinguishes_damage_skips_and_io_failure_without_mutation() {
+        let mut d = Mock::new();
+        let mut v = Volume::new(&mut d);
+        v.format_blank().unwrap();
+        v.put(None, "A", b"ALPHA").unwrap();
+        v.put(None, "B", &[3; 513]).unwrap();
+        let c = v.put(None, "EMPTY", &[]).unwrap();
+        let usage = v.usage(c).unwrap();
+        let expected = d.disk;
+        let writes = d.count;
+        assert_eq!(
+            Volume::new(&mut d).check_files(c, usage, 512).unwrap(),
+            FileCheck {
+                checked_ok: 2,
+                damaged: 0,
+                skipped: 1
+            }
+        );
+        d.disk[c.find(1).unwrap().start() as usize][0] ^= 1;
+        d.disk[c.find(2).unwrap().start() as usize + 1][511] = 1;
+        let damaged = d.disk;
+        assert_eq!(
+            Volume::new(&mut d).check_files(c, usage, 65536).unwrap(),
+            FileCheck {
+                checked_ok: 1,
+                damaged: 2,
+                skipped: 0
+            }
+        );
+        d.calls = 0;
+        d.fail = Some(3);
+        assert_eq!(
+            Volume::new(&mut d).check_files(c, usage, 65536),
+            Err(Error::Io(()))
+        );
+        d.fail = None;
+        assert_eq!(d.disk, damaged);
+        d.disk = expected;
+        // Even a changed alternate with the same selected generation is stale.
+        d.disk[0][44] ^= 1;
+        let changed = d.disk;
+        assert_eq!(
+            Volume::new(&mut d).check_files(c, usage, 65536),
+            Err(Error::Changed)
+        );
+        assert_eq!(d.disk, changed);
         assert_eq!(d.count, writes);
     }
 

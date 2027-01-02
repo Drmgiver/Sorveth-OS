@@ -135,6 +135,23 @@ impl<'a, B: BlockDevice> Service<'a, B> {
         Ok(usage)
     }
 
+    /// Explicit trusted health scan; no app-facing capability or payload export.
+    #[cfg(feature = "qemu-catalog-space")]
+    pub(crate) fn check_files(
+        &mut self,
+        expected: Catalog,
+        usage: sorveth_note::catalog::Usage,
+    ) -> Result<catalog_io::FileCheck, Error<B::Error>> {
+        if self.observed_catalog()? != expected {
+            return Err(Error::Stale);
+        }
+        let result = self.volume.check_files(expected, usage, MAX_REQUEST);
+        if self.observed_catalog()? != expected {
+            return Err(Error::Stale);
+        }
+        result.map_err(Into::into)
+    }
+
     /// Supervisor explicitly creates a file. No automatic grant or format.
     pub(crate) fn provision(&mut self, name: &str, bytes: &[u8]) -> Result<u32, Error<B::Error>> {
         self.ready()?;

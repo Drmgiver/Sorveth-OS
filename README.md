@@ -20,15 +20,16 @@ keyboard and pointer navigation, and a catalog-backed isolated Notes
 client. Create, edit, save, reopen, rename, delete and copy (including
 a multi-sector binary independent of Notes) have passed cold-boot tests.
 File Info checks bounded payload checksums and Storage shows allocation
-including extents retained by the alternate catalog. The exact M4-H
-[acceptance run](https://github.com/Drmgiver/Sorveth-OS/actions/runs/53284195770)
+including extents retained by the alternate catalog. The exact M4-I
+[acceptance run](https://github.com/Drmgiver/Sorveth-OS/actions/runs/53297157736)
 passed all five jobs. This is a dedicated eight-entry test volume, not
 a general filesystem or a physical hardware guarantee. The verified
 [M4-H recovery policy](docs/M4-H-DEGRADED-METADATA.md) refuses mutation
-when the alternate metadata snapshot is unreadable. The next [M4-I
-metadata diagnostics](docs/M4-I-METADATA-STATUS.md) extend Storage with
-per-slot state and full generation, pending native verification. No
-automatic repair or installation is provided.
+when the alternate metadata snapshot is unreadable. [M4-I metadata
+diagnostics](docs/M4-I-METADATA-STATUS.md) show each slot's state and full
+generation. The next [M4-J live file check](docs/M4-J-LIVE-FILE-CHECK.md)
+adds an explicit read-only health scan from Storage, pending native
+verification. No automatic repair or installation is provided.
 
 ## Earlier verified kernel milestones
 
