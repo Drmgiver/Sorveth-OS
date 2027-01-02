@@ -294,7 +294,7 @@ def check_file_info(frame, name, identity, size, integrity="CHECKSUM OK"):
     glyphs(frame,"ESC CLOSE",x+8,y+107,1,TEXT)
 
 
-def check_storage(frame, files, live, previous, free, largest, slots=2, recovery=False):
+def check_storage(frame, files, live, previous, free, largest, slots=2, recovery=False, generations=(7,6), active=0):
     w,h,_=frame
     x,y=w//4+26,h//4
     glyphs(frame,"STORAGE",x+8,y+8,2,MINT)
@@ -306,8 +306,13 @@ def check_storage(frame, files, live, previous, free, largest, slots=2, recovery
         glyphs(frame,label,x+8,top,1,MINT)
         glyphs(frame,str(value),x+112,top,1,TEXT)
     glyphs(frame,"OF 8",x+130,y+29,1,TEXT)
-    glyphs(frame,"RECOVERY READ ONLY" if recovery else "512 BYTES PER SECTOR",x+8,y+121,1,TEXT)
-    glyphs(frame,"ESC CLOSE",x+8,y+135,1,TEXT)
+    glyphs(frame,"METADATA GENERATIONS",x+8,y+121,1,MINT)
+    for slot,generation in enumerate(generations):
+        top=y+134+slot*13
+        glyphs(frame,"SLOT "+str(slot)+(" ACTIVE" if slot==active else ""),x+8,top,1,MINT)
+        glyphs(frame,str(generation),x+112,top,1,TEXT)
+    glyphs(frame,"RECOVERY READ ONLY" if recovery else "512 BYTES PER SECTOR",x+8,y+161,1,TEXT)
+    glyphs(frame,"ESC CLOSE",x+8,y+175,1,TEXT)
 
 
 def copying(mode,key,capture,output,cmd):
@@ -328,10 +333,10 @@ def copying(mode,key,capture,output,cmd):
             key(ch,"name edited")
     if mode=="copy-first":
         key("f10","storage opened")
-        capture("storage-original",lambda f: check_storage(f,3,4,0,4090,4090))
+        capture("storage-original",lambda f: check_storage(f,3,4,0,4090,4090,generations=(3,4),active=1))
         key("f4","storage input ignored")
         key("f12","storage input ignored")
-        capture("storage-modal-unchanged",lambda f: check_storage(f,3,4,0,4090,4090))
+        capture("storage-modal-unchanged",lambda f: check_storage(f,3,4,0,4090,4090,generations=(3,4),active=1))
         key("esc","storage closed")
         key("f9","info browser opened")
         browser("info-original-list","FILE INFO",original)
@@ -385,7 +390,7 @@ def copying(mode,key,capture,output,cmd):
         capture("copy-independently-saved",lambda f: check_note(f,"BACKUP","ALPHAX","SAVED TO DISK"))
         key("esc","note closed")
         key("f10","storage opened")
-        capture("storage-reserved",lambda f: check_storage(f,4,5,1,4088,4088))
+        capture("storage-reserved",lambda f: check_storage(f,4,5,1,4088,4088,generations=(5,6),active=1))
         key("esc","storage closed")
         key("f12","copy browser opened")
         key("3","copy dialog opened")
@@ -458,7 +463,7 @@ def degraded_metadata(key,capture,output,cmd):
     # retains four files; the newest copy's sectors must not be reused.
     files=[("Alpha",1,5),("Beta",2,4),("Archive",3,513),("BACKUP",4,6)]
     key("f10","storage opened")
-    capture("recovery-read-only",lambda f: check_storage(f,4,5,"UNKNOWN","UNKNOWN","UNKNOWN",1,True))
+    capture("recovery-read-only",lambda f: check_storage(f,4,5,"UNKNOWN","UNKNOWN","UNKNOWN",1,True,("INVALID",6),1))
     key("esc","storage closed")
     key("f9","info browser opened")
     capture("recovery-files",lambda f: copy_browser(f,"FILE INFO",files))
@@ -496,6 +501,27 @@ def degraded_metadata(key,capture,output,cmd):
     assert data.count(MARK+"save failure reason=RECOVERY REQUIRED")==1
     for mark in ("file copied","file deleted","file renamed","file created","saved"):
         assert MARK+mark+"\n" not in data
+    cmd("quit")
+
+
+def blank_metadata(key,capture,output,cmd):
+    files=[("Alpha",1,5),("Beta",2,4),("Archive",3,513),("BACKUP",4,6),("ARCHIVE2",5,513)]
+    key("f10","storage opened")
+    capture("blank-alternate",lambda f: check_storage(f,5,7,"UNKNOWN","UNKNOWN","UNKNOWN",1,True,(7,"BLANK"),0))
+    key("esc","storage closed")
+    key("f9","info browser opened")
+    capture("blank-files",lambda f: copy_browser(f,"FILE INFO",files))
+    key("5","info opened")
+    capture("blank-archive-info",lambda f: check_file_info(f,"ARCHIVE2",5,513))
+    key("esc","info closed")
+    key("f8","create dialog opened")
+    for ch in "new": key(ch,"name edited")
+    key("ret","name refused")
+    capture("blank-create-refused",lambda f: check_name_dialog(f,"NEW NOTE","NEW","RECOVERY REQUIRED",None))
+    key("esc","name cancelled")
+    data=output()
+    assert data.count(MARK+"name refused")==1
+    assert MARK+"file created" not in data
     cmd("quit")
 
 
@@ -577,6 +603,9 @@ def main(folder, mode):
                 return
             if mode.startswith("deletion-"):
                 deletion(mode,key,capture,output,cmd)
+                return
+            if mode=="metadata-blank":
+                blank_metadata(key,capture,output,cmd)
                 return
             if mode=="metadata-degraded":
                 degraded_metadata(key,capture,output,cmd)

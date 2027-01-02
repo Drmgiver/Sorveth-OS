@@ -1,0 +1,7 @@
+# M4-I: inspect both metadata snapshots
+
+M4-H passed all five acceptance jobs at commit 5600e703831dc26b5be310c8a9809cbb446ca3c4 ([run 53284195770](https://github.com/Drmgiver/Sorveth-OS/actions/runs/53284195770)). Native fallback reads surviving Notes and refuses every write, with exact unchanged disk.
+
+F10 Storage now presents the selected metadata slot, full 64-bit generation of each valid slot, and BLANK versus INVALID for the alternate. The display derives from the very same checked metadata pair as allocation accounting. It neither reads payloads nor grants app authority, writes, repairs or chooses a different snapshot. Valid metadata does not prove payload integrity, authenticity or lack of data loss. The existing volume refusal rules (including foreign or conflicting metadata) remain unchanged. Unknown free space remains unknown even when the latest surviving generation can be read.
+
+Acceptance adds exact pixel checks for generations before and after copy/save, restart and damaged payload, and the older valid snapshot after a damaged latest CRC. A separate disposable fixture erases only the older metadata slot and checks that the newer generation still exposes all five identities, verifies the copied binary, refuses a create, and leaves both images byte-for-byte unchanged. The host tests cover fresh genesis, slot selection, blank/invalid states, no I/O mutation, and full-width generation display at the minimum framebuffer size. Native tests for M4-I are pending; this remains a bounded test volume, not general filesystem recovery.

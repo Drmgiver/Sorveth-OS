@@ -9,7 +9,7 @@ use crate::{
 };
 use sorveth_cap::Rights;
 use sorveth_note::{
-    catalog::{Catalog, Error as CatalogError, File, MAX_FILES, MAX_NAME},
+    catalog::{Catalog, Error as CatalogError, File, MetadataSlot, MAX_FILES, MAX_NAME},
     catalog_io::{self, BlockDevice},
 };
 
@@ -43,6 +43,20 @@ fn decimal(mut id: u32) -> ([u8; 10], usize) {
         digits[start] = b'0' + (id % 10) as u8;
         id /= 10;
         if id == 0 {
+            return (digits, start);
+        }
+    }
+}
+
+// Full on-disk u64 generation, without truncation or heap formatting.
+fn generation_decimal(mut value: u64) -> ([u8; 20], usize) {
+    let mut digits = [b'0'; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
             return (digits, start);
         }
     }
@@ -213,7 +227,7 @@ pub(super) struct StorageDialog {
 impl StorageDialog {
     pub(super) fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
         let (x, y, w) = Browser::frame(width, height);
-        let h = 149;
+        let h = 189;
         surface.rect(x, y, w, h, FOCUSED);
         surface.rect(x + 2, y + 2, w - 4, h - 4, INK);
         surface.text(x + 8, y + 8, "STORAGE", 2, FOCUSED);
@@ -240,9 +254,34 @@ impl StorageDialog {
                 surface.text(x + 130, top, "OF 8", 1, TEXT);
             }
         }
+        surface.text(x + 8, y + 121, "METADATA GENERATIONS", 1, FOCUSED);
+        for (slot, state) in self.usage.metadata_slots.into_iter().enumerate() {
+            let top = y + 134 + slot as u32 * 13;
+            let label = match (slot, slot == self.usage.selected_slot) {
+                (0, true) => "SLOT 0 ACTIVE",
+                (1, true) => "SLOT 1 ACTIVE",
+                (0, false) => "SLOT 0",
+                _ => "SLOT 1",
+            };
+            surface.text(x + 8, top, label, 1, FOCUSED);
+            match state {
+                MetadataSlot::Blank => surface.text(x + 112, top, "BLANK", 1, TEXT),
+                MetadataSlot::Invalid => surface.text(x + 112, top, "INVALID", 1, TEXT),
+                MetadataSlot::Valid(generation) => {
+                    let (digits, start) = generation_decimal(generation);
+                    surface.text(
+                        x + 112,
+                        top,
+                        core::str::from_utf8(&digits[start..]).unwrap(),
+                        1,
+                        TEXT,
+                    );
+                }
+            }
+        }
         surface.text(
             x + 8,
-            y + 121,
+            y + 161,
             if self.usage.recovery_read_only {
                 "RECOVERY READ ONLY"
             } else {
@@ -251,7 +290,7 @@ impl StorageDialog {
             1,
             TEXT,
         );
-        surface.text(x + 8, y + 135, "ESC CLOSE", 1, TEXT);
+        surface.text(x + 8, y + 175, "ESC CLOSE", 1, TEXT);
     }
 }
 
@@ -1217,16 +1256,24 @@ mod tests {
             labels: usize,
             unknown: usize,
             recovery: bool,
+            max_generation: bool,
+            selected_slot: bool,
+            invalid: bool,
+            blank: bool,
         }
         impl Surface for Witness {
             fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, _: u32) {
                 assert!(x + w <= 480 && y + h <= 320);
             }
             fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, _: u32) {
-                assert!(x + text.len() as u32 * 6 * scale <= 386 && y + 8 * scale <= 229);
+                assert!(x + text.len() as u32 * 6 * scale <= 386 && y + 8 * scale <= 269);
                 self.labels += 1;
                 self.unknown += usize::from(text == "UNKNOWN");
                 self.recovery |= text == "RECOVERY READ ONLY";
+                self.max_generation |= text == "18446744073709551615";
+                self.selected_slot |= text == "SLOT 0 ACTIVE";
+                self.invalid |= text == "INVALID";
+                self.blank |= text == "BLANK";
             }
         }
         let mut dialog = StorageDialog {
@@ -1238,6 +1285,11 @@ mod tests {
                 free_sectors: u32::MAX - 4,
                 largest_run: u32::MAX - 4,
                 valid_slots: 2,
+                metadata_slots: [
+                    MetadataSlot::Valid(u64::MAX),
+                    MetadataSlot::Valid(u64::MAX - 1),
+                ],
+                selected_slot: 0,
                 recovery_read_only: false,
             },
         };
@@ -1245,17 +1297,27 @@ mod tests {
             labels: 0,
             unknown: 0,
             recovery: false,
+            max_generation: false,
+            selected_slot: false,
+            invalid: false,
+            blank: false,
         };
         dialog.draw(480, 320, &mut witness);
-        assert_eq!(witness.labels, 18);
+        assert_eq!(witness.labels, 23);
         assert_eq!(witness.unknown, 0);
         assert!(!witness.recovery);
+        assert!(witness.max_generation && witness.selected_slot);
+        assert!(!witness.invalid && !witness.blank);
         dialog.usage.recovery_read_only = true;
         dialog.usage.valid_slots = 1;
+        dialog.usage.metadata_slots[1] = MetadataSlot::Invalid;
         dialog.draw(480, 320, &mut witness);
-        assert_eq!(witness.labels, 36);
+        assert_eq!(witness.labels, 46);
         assert_eq!(witness.unknown, 3);
-        assert!(witness.recovery);
+        assert!(witness.recovery && witness.invalid);
+        dialog.usage.metadata_slots[1] = MetadataSlot::Blank;
+        dialog.draw(480, 320, &mut witness);
+        assert!(witness.blank);
         let mut scene = Scene::default();
         scene.catalog.storage_dialog = Some(dialog);
         let active = scene.active;

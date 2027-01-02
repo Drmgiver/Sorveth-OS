@@ -351,6 +351,14 @@ mod tests {
         let damaged = d.disk;
         let usage = Volume::new(&mut d).usage(loaded).unwrap();
         assert_eq!(usage.valid_slots, 1);
+        assert_eq!(
+            usage.metadata_slots,
+            [
+                catalog::MetadataSlot::Invalid,
+                catalog::MetadataSlot::Valid(2)
+            ]
+        );
+        assert_eq!(usage.selected_slot, 1);
         assert_eq!(usage.live_sectors, 2);
         assert!(usage.recovery_read_only);
         assert_eq!(
@@ -382,6 +390,19 @@ mod tests {
             let catalog = v.catalog().unwrap();
             let usage = v.usage(catalog).unwrap();
             assert!(usage.recovery_read_only);
+            assert_eq!(usage.selected_slot, 1 - slot);
+            assert_eq!(
+                usage.metadata_slots[slot],
+                if blank {
+                    catalog::MetadataSlot::Blank
+                } else {
+                    catalog::MetadataSlot::Invalid
+                }
+            );
+            assert_eq!(
+                usage.metadata_slots[1 - slot],
+                catalog::MetadataSlot::Valid(catalog.generation())
+            );
             let mut out = [0; 5];
             v.read_file(1, &mut out).unwrap();
             assert_eq!(&out, b"ALPHA");

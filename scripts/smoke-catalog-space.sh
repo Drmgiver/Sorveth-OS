@@ -51,7 +51,7 @@ cleanup() {
     wait "$QEMU_PID" 2>/dev/null || true
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
-    for mode in first restart wrong nonblank foreign management-first management-restart deletion-first deletion-restart copy-first copy-restart info-corrupt metadata-degraded; do
+    for mode in first restart wrong nonblank foreign management-first management-restart deletion-first deletion-restart copy-first copy-restart info-corrupt metadata-degraded metadata-blank; do
       [[ -d "$TMP/$mode" ]] || continue
       dest="$SORVETH_QEMU_ARTIFACT_DIR/catalog-space/$mode"
       mkdir -p "$dest"
@@ -267,5 +267,20 @@ sha256sum "$TMP/metadata-degraded.img" > "$TMP/metadata-degraded.sha"
 boot metadata-degraded "$TMP/metadata-degraded.img" SVSPACE-CATALOG-ONLY 0
 sha256sum -c "$TMP/metadata-degraded.sha"
 sha256sum -c "$TMP/copy.sha"
-echo 'Degraded metadata fallback permits inspection but refuses all writes' 
+echo 'Degraded metadata fallback permits inspection but refuses all writes'
+# A separately erased older metadata slot also blocks writes, while the
+# surviving newer generation retains all five identities.
+python3 - "$TMP/copy.img" "$TMP/metadata-blank.img" <<'PYBLANK'
+import pathlib,struct,sys
+disk=bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+assert struct.unpack_from("<Q",disk,32)[0]==7
+assert struct.unpack_from("<Q",disk,512+32)[0]==6
+disk[512:1024]=bytes(512)
+pathlib.Path(sys.argv[2]).write_bytes(disk)
+PYBLANK
+sha256sum "$TMP/metadata-blank.img" > "$TMP/metadata-blank.sha"
+boot metadata-blank "$TMP/metadata-blank.img" SVSPACE-CATALOG-ONLY 0
+sha256sum -c "$TMP/metadata-blank.sha"
+sha256sum -c "$TMP/copy.sha"
+echo 'Blank alternate reported without modifying the surviving volume'
 fi

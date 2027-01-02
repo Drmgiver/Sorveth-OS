@@ -320,6 +320,15 @@ fn writable(g: Geometry, slots: &[Slot; 2]) -> Result<(usize, Catalog, Option<Ca
     Ok((index, c, previous))
 }
 
+/// Observed metadata sector state. A valid generation certifies metadata
+/// structure/CRC only, not payload integrity or authenticity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetadataSlot {
+    Blank,
+    Invalid,
+    Valid(u64),
+}
+
 /// Metadata-only space accounting. Counts exclude the two catalog sectors;
 /// previous-only extents remain reserved until another publication replaces
 /// that snapshot. Neither free sectors nor the largest run confer authority.
@@ -332,6 +341,8 @@ pub struct Usage {
     pub free_sectors: u32,
     pub largest_run: u32,
     pub valid_slots: u32,
+    pub metadata_slots: [MetadataSlot; 2],
+    pub selected_slot: usize,
     /// When true, previous-only, free and largest-run counts are unknown
     /// and encoded as zero; callers must not display them as available.
     pub recovery_read_only: bool,
@@ -375,6 +386,12 @@ pub fn usage(g: Geometry, slots: &[Slot; 2]) -> Result<(Catalog, Usage), Error> 
             free_sectors: if read_only { 0 } else { free },
             largest_run: if read_only { 0 } else { largest },
             valid_slots: 1 + u32::from(previous.is_some()),
+            metadata_slots: slots.each_ref().map(|slot| match decode(g, slot) {
+                Read::Blank => MetadataSlot::Blank,
+                Read::Good(catalog) => MetadataSlot::Valid(catalog.generation()),
+                Read::Bad | Read::Foreign => MetadataSlot::Invalid,
+            }),
+            selected_slot: index,
             recovery_read_only: read_only,
         },
     ))
@@ -572,6 +589,8 @@ mod tests {
                 free_sectors: 10,
                 largest_run: 10,
                 valid_slots: 1,
+                metadata_slots: [MetadataSlot::Valid(1), MetadataSlot::Blank],
+                selected_slot: 0,
                 recovery_read_only: false,
             }
         );
@@ -591,6 +610,8 @@ mod tests {
                 free_sectors: 5,
                 largest_run: 5,
                 valid_slots: 2,
+                metadata_slots: [MetadataSlot::Valid(3), MetadataSlot::Valid(4)],
+                selected_slot: 1,
                 recovery_read_only: false,
             }
         );
@@ -606,6 +627,8 @@ mod tests {
                 free_sectors: 7,
                 largest_run: 5,
                 valid_slots: 2,
+                metadata_slots: [MetadataSlot::Valid(5), MetadataSlot::Valid(4)],
+                selected_slot: 0,
                 recovery_read_only: false,
             }
         );
