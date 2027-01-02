@@ -8,12 +8,27 @@ resource environment and application platform are designed for human control
 and portability, whether or not Sorveth Mind (its optional AI component)
 is enabled. The code is GPL-3.0-only.
 
-> **Development status (October 29, 2026): early microkernel engineering,
-> not a complete or safe daily-use OS.** Only QEMU/OVMF boot and controlled
+> **Development status (January 2, 2027, experimental M4 branch):
+> native VM prototype, not a complete or safe daily-use OS.** Only QEMU/OVMF boot and controlled
 > verification programs have been tested. Do **not** boot this on real
 > hardware or entrust personal data to it.
 
-## Verified milestones
+## Current experimental branch: M4
+
+The controlled x86-64 QEMU/OVMF fixture now has a native graphical Space,
+keyboard and pointer navigation, and a catalog-backed isolated Notes
+client. Create, edit, save, reopen, rename, delete and copy (including
+a multi-sector binary independent of Notes) have passed cold-boot tests.
+File Info checks bounded payload checksums and Storage shows allocation
+including extents retained by the alternate catalog. The exact M4-G
+[acceptance run](https://github.com/Drmgiver/Sorveth-OS/actions/runs/53271894649)
+passed all five jobs. This is a dedicated eight-entry test volume, not
+a general filesystem or a physical hardware guarantee. The new
+[M4-H recovery policy](docs/M4-H-DEGRADED-METADATA.md) is staged for
+native verification; it refuses mutation when the alternate metadata
+snapshot is unreadable. No automatic repair or installation is provided.
+
+## Earlier verified kernel milestones
 
 | Area | What actual QEMU/host tests demonstrate | Boundary |
 |---|---|---|
@@ -33,7 +48,7 @@ page. QEMU verified the hardware #PF, CR2 address and user-mode
 protection-violation bits. This establishes one concrete privilege boundary,
 not complete process isolation.
 
-The latest accepted kernel changes passed host and QEMU tests in
+Earlier kernel changes passed host and QEMU tests in
 [GitHub Actions run 41005015817](https://github.com/Drmgiver/Sorveth-OS/actions/runs/41005015817).
 Earlier milestone evidence remains in the development log.
 Source commits, builds, boot tests and hardware support are **separate** claims.
@@ -43,8 +58,8 @@ Source commits, builds, boot tests and hardware support are **separate** claims.
 | Subsystem | Intended role | Current state |
 |---|---|---|
 | **Sorveth Core** | Capability-based microkernel, memory protection, processes, IPC | Early kernel and controlled A/B ring-3 process, copy and security probes; no general process runtime |
-| **Sorveth Space** | Original project/activity desktop, windowing, input | Design only |
-| **Sorveth Vault** | User-owned structured resources and portable storage | Design only |
+| **Sorveth Space** | Original project/activity desktop, windowing, input | Interactive native VM fixture with Notes and scoped file management |
+| **Sorveth Vault** | User-owned structured resources and portable storage | Experimental catalog volume; no general filesystem |
 | **Sorveth Forge** | Native app creation and editing tools | Planned |
 | **Sorveth Atlas / Frame / Script** | Resource exploration, media tools and automation | Planned |
 | **Sorveth Mind** | Optional local AI orchestration and app generation | Design only |

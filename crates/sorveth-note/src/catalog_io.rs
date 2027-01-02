@@ -352,8 +352,49 @@ mod tests {
         let usage = Volume::new(&mut d).usage(loaded).unwrap();
         assert_eq!(usage.valid_slots, 1);
         assert_eq!(usage.live_sectors, 2);
+        assert!(usage.recovery_read_only);
+        assert_eq!(
+            (usage.free_sectors, usage.previous_only, usage.largest_run),
+            (0, 0, 0)
+        );
         assert_eq!(d.disk, damaged);
         assert_eq!(d.count, writes);
+    }
+
+    #[test]
+    fn degraded_snapshot_reads_but_all_mutations_refuse_without_writes() {
+        let mut initial = Mock::new();
+        let mut v = Volume::new(&mut initial);
+        v.format_blank().unwrap();
+        v.put(None, "A", b"ALPHA").unwrap();
+        v.put(None, "B", b"BETA").unwrap();
+        // Both fallback situations and an erased alternate after genesis.
+        for (slot, blank) in [(0, false), (1, false), (1, true)] {
+            let mut d = initial.clone();
+            if blank {
+                d.disk[slot] = [0; SLOT_SIZE];
+            } else {
+                d.disk[slot][44] ^= 1;
+            }
+            let before = d.disk;
+            let writes = d.count;
+            let mut v = Volume::new(&mut d);
+            let catalog = v.catalog().unwrap();
+            let usage = v.usage(catalog).unwrap();
+            assert!(usage.recovery_read_only);
+            let mut out = [0; 5];
+            v.read_file(1, &mut out).unwrap();
+            assert_eq!(&out, b"ALPHA");
+            v.verify_file(catalog, 1).unwrap();
+            let refused = Err(Error::Catalog(catalog::Error::RecoveryRequired));
+            assert_eq!(v.put(None, "C", b"C"), refused);
+            assert_eq!(v.put(Some(1), "A", b"X"), refused);
+            assert_eq!(v.rename(1, "X"), refused);
+            assert_eq!(v.remove(1), refused);
+            assert_eq!(v.duplicate(catalog, 1, "COPY"), refused);
+            assert_eq!(d.disk, before);
+            assert_eq!(d.count, writes);
+        }
     }
 
     #[test]

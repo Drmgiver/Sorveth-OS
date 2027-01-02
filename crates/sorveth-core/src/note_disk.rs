@@ -1203,7 +1203,9 @@ mod space_mount {
     fn classify_io<E>(error: IoError<E>, media: bool) -> Kind {
         match error {
             IoError::Io(_) => Kind::DeviceIo,
-            IoError::Uncertain | IoError::Changed => Kind::RecoveryRequired,
+            IoError::Uncertain
+            | IoError::Changed
+            | IoError::Catalog(CatalogError::RecoveryRequired) => Kind::RecoveryRequired,
             IoError::Nonblank if media => Kind::InvalidMedia,
             IoError::Catalog(
                 CatalogError::Corrupt | CatalogError::Conflict | CatalogError::WrongVolume,

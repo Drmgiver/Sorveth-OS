@@ -51,7 +51,7 @@ cleanup() {
     wait "$QEMU_PID" 2>/dev/null || true
   fi
   if [[ -n "${SORVETH_QEMU_ARTIFACT_DIR:-}" ]]; then
-    for mode in first restart wrong nonblank foreign management-first management-restart deletion-first deletion-restart copy-first copy-restart info-corrupt; do
+    for mode in first restart wrong nonblank foreign management-first management-restart deletion-first deletion-restart copy-first copy-restart info-corrupt metadata-degraded; do
       [[ -d "$TMP/$mode" ]] || continue
       dest="$SORVETH_QEMU_ARTIFACT_DIR/catalog-space/$mode"
       mkdir -p "$dest"
@@ -252,4 +252,20 @@ boot info-corrupt "$TMP/info-corrupt.img" SVSPACE-CATALOG-ONLY 0
 sha256sum -c "$TMP/info-corrupt.sha"
 sha256sum -c "$TMP/copy.sha"
 echo 'Native read-only file inspection distinguishes payload and padding corruption'
+# On another disposable copy, damage the current metadata CRC, not payload.
+# Recovery must expose the older valid generation but preserve every byte
+# (including the unknown extents in the damaged current snapshot).
+python3 - "$TMP/copy.img" "$TMP/metadata-degraded.img" <<'PYMETA'
+import pathlib,struct,sys
+disk=bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+assert struct.unpack_from("<Q",disk,32)[0]==7
+assert struct.unpack_from("<Q",disk,512+32)[0]==6
+disk[44]^=1
+pathlib.Path(sys.argv[2]).write_bytes(disk)
+PYMETA
+sha256sum "$TMP/metadata-degraded.img" > "$TMP/metadata-degraded.sha"
+boot metadata-degraded "$TMP/metadata-degraded.img" SVSPACE-CATALOG-ONLY 0
+sha256sum -c "$TMP/metadata-degraded.sha"
+sha256sum -c "$TMP/copy.sha"
+echo 'Degraded metadata fallback permits inspection but refuses all writes' 
 fi

@@ -19,6 +19,7 @@ pub enum Error {
     Unformatted,
     AlreadyFormatted,
     Corrupt,
+    RecoveryRequired,
     Conflict,
     Exhausted,
     InvalidName,
@@ -293,6 +294,32 @@ pub fn open(g: Geometry, slots: &[Slot; 2]) -> Result<Catalog, Error> {
     current(g, slots).map(|(_, c, _)| c)
 }
 
+// Only pristine genesis may have a missing alternate. An unreadable
+// snapshot may still describe extents or identities absent from the fallback.
+// Never allocate or overwrite metadata until an explicit recovery exists.
+fn recovery_read_only(
+    g: Geometry,
+    slots: &[Slot; 2],
+    index: usize,
+    c: Catalog,
+    previous: Option<Catalog>,
+) -> bool {
+    previous.is_none()
+        && !(index == 0
+            && c.generation == 1
+            && c.next_id == 1
+            && c.files().next().is_none()
+            && matches!(decode(g, &slots[1]), Read::Blank))
+}
+
+fn writable(g: Geometry, slots: &[Slot; 2]) -> Result<(usize, Catalog, Option<Catalog>), Error> {
+    let (index, c, previous) = current(g, slots)?;
+    if recovery_read_only(g, slots, index, c, previous) {
+        return Err(Error::RecoveryRequired);
+    }
+    Ok((index, c, previous))
+}
+
 /// Metadata-only space accounting. Counts exclude the two catalog sectors;
 /// previous-only extents remain reserved until another publication replaces
 /// that snapshot. Neither free sectors nor the largest run confer authority.
@@ -305,10 +332,14 @@ pub struct Usage {
     pub free_sectors: u32,
     pub largest_run: u32,
     pub valid_slots: u32,
+    /// When true, previous-only, free and largest-run counts are unknown
+    /// and encoded as zero; callers must not display them as available.
+    pub recovery_read_only: bool,
 }
 
 pub fn usage(g: Geometry, slots: &[Slot; 2]) -> Result<(Catalog, Usage), Error> {
-    let (_, c, previous) = current(g, slots)?;
+    let (index, c, previous) = current(g, slots)?;
+    let read_only = recovery_read_only(g, slots, index, c, previous);
     let live = c.files().map(|f| f.sectors()).sum::<u32>();
     let mut extents = [(0u32, 0u32); MAX_FILES * 2];
     let mut count = 0;
@@ -340,10 +371,11 @@ pub fn usage(g: Geometry, slots: &[Slot; 2]) -> Result<(Catalog, Usage), Error> 
             files: c.files().count() as u32,
             data_sectors: data,
             live_sectors: live,
-            previous_only: data - free - live,
-            free_sectors: free,
-            largest_run: largest,
+            previous_only: if read_only { 0 } else { data - free - live },
+            free_sectors: if read_only { 0 } else { free },
+            largest_run: if read_only { 0 } else { largest },
             valid_slots: 1 + u32::from(previous.is_some()),
+            recovery_read_only: read_only,
         },
     ))
 }
@@ -435,7 +467,7 @@ fn put_descriptor(
     len: u32,
     checksum: u32,
 ) -> Result<Plan, Error> {
-    let (index, mut c, previous) = current(g, slots)?;
+    let (index, mut c, previous) = writable(g, slots)?;
     let name = name_bytes(name)?;
     if c.files().any(|f| f.name == name && Some(f.id) != id) {
         return Err(Error::DuplicateName);
@@ -469,7 +501,7 @@ fn put_descriptor(
 }
 
 pub fn rename(g: Geometry, slots: &[Slot; 2], id: u32, name: &str) -> Result<Plan, Error> {
-    let (index, mut c, _) = current(g, slots)?;
+    let (index, mut c, _) = writable(g, slots)?;
     let name = name_bytes(name)?;
     if c.files().any(|f| f.name == name && f.id != id) {
         return Err(Error::DuplicateName);
@@ -484,7 +516,7 @@ pub fn rename(g: Geometry, slots: &[Slot; 2], id: u32, name: &str) -> Result<Pla
 }
 
 pub fn remove(g: Geometry, slots: &[Slot; 2], id: u32) -> Result<Plan, Error> {
-    let (index, mut c, _) = current(g, slots)?;
+    let (index, mut c, _) = writable(g, slots)?;
     *c.files
         .iter_mut()
         .find(|f| f.id != 0 && f.id == id)
@@ -540,6 +572,7 @@ mod tests {
                 free_sectors: 10,
                 largest_run: 10,
                 valid_slots: 1,
+                recovery_read_only: false,
             }
         );
         let p = put(g, &slots, None, "A", &[1; 513]).unwrap();
@@ -558,6 +591,7 @@ mod tests {
                 free_sectors: 5,
                 largest_run: 5,
                 valid_slots: 2,
+                recovery_read_only: false,
             }
         );
         let p = put(g, &slots, None, "Empty", &[]).unwrap();
@@ -572,6 +606,7 @@ mod tests {
                 free_sectors: 7,
                 largest_run: 5,
                 valid_slots: 2,
+                recovery_read_only: false,
             }
         );
         assert_eq!(
@@ -747,12 +782,13 @@ mod tests {
         assert_eq!(remove(g, &slots, 0), Err(Error::NotFound));
         let mut c = open(g, &slots).unwrap();
         c.generation = u64::MAX;
-        slots = [encode(g, c), [0; SLOT_SIZE]];
+        // Both slots valid: isolate exhaustion from degraded-metadata refusal.
+        slots = [encode(g, c), encode(g, c)];
         assert_eq!(rename(g, &slots, 1, "I"), Err(Error::Exhausted));
         c.generation = 1;
         c.next_id = u32::MAX;
         c.files[0] = EMPTY;
-        slots = [encode(g, c), [0; SLOT_SIZE]];
+        slots = [encode(g, c), encode(g, c)];
         assert_eq!(put(g, &slots, None, "I", b"x"), Err(Error::Exhausted));
     }
 }

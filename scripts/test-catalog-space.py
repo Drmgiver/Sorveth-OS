@@ -294,7 +294,7 @@ def check_file_info(frame, name, identity, size, integrity="CHECKSUM OK"):
     glyphs(frame,"ESC CLOSE",x+8,y+107,1,TEXT)
 
 
-def check_storage(frame, files, live, previous, free, largest, slots=2):
+def check_storage(frame, files, live, previous, free, largest, slots=2, recovery=False):
     w,h,_=frame
     x,y=w//4+26,h//4
     glyphs(frame,"STORAGE",x+8,y+8,2,MINT)
@@ -306,7 +306,7 @@ def check_storage(frame, files, live, previous, free, largest, slots=2):
         glyphs(frame,label,x+8,top,1,MINT)
         glyphs(frame,str(value),x+112,top,1,TEXT)
     glyphs(frame,"OF 8",x+130,y+29,1,TEXT)
-    glyphs(frame,"512 BYTES PER SECTOR",x+8,y+121,1,TEXT)
+    glyphs(frame,"RECOVERY READ ONLY" if recovery else "512 BYTES PER SECTOR",x+8,y+121,1,TEXT)
     glyphs(frame,"ESC CLOSE",x+8,y+135,1,TEXT)
 
 
@@ -453,6 +453,52 @@ def corrupt_info(key,capture,output,cmd):
     cmd("quit")
 
 
+def degraded_metadata(key,capture,output,cmd):
+    # Latest metadata (generation 7) was damaged. The older generation
+    # retains four files; the newest copy's sectors must not be reused.
+    files=[("Alpha",1,5),("Beta",2,4),("Archive",3,513),("BACKUP",4,6)]
+    key("f10","storage opened")
+    capture("recovery-read-only",lambda f: check_storage(f,4,5,"UNKNOWN","UNKNOWN","UNKNOWN",1,True))
+    key("esc","storage closed")
+    key("f9","info browser opened")
+    capture("recovery-files",lambda f: copy_browser(f,"FILE INFO",files))
+    key("4","info opened")
+    capture("recovery-backup-info",lambda f: check_file_info(f,"BACKUP",4,6))
+    key("esc","info closed")
+    # Each explicit mutation is refused by the planner, not merely hidden.
+    for shortcut,opened,select,dialog,title,typed,chosen in [
+      ("f8","create dialog opened",None,None,"NEW NOTE","NEW",None),
+      ("f6","rename browser opened","1","rename dialog opened","RENAME FILE","OTHER",("Alpha",1)),
+      ("f11","delete browser opened","1","delete dialog opened","DELETE FILE","DELETE",("Alpha",1)),
+      ("f12","copy browser opened","1","copy dialog opened","COPY FILE","COPY",("Alpha",1)),
+    ]:
+        key(shortcut,opened)
+        if select: key(select,dialog)
+        for ch in typed.lower(): key(ch,"name edited")
+        key("ret","name refused")
+        capture("recovery-refused-"+shortcut,
+                lambda f: check_name_dialog(f,title,typed,"RECOVERY REQUIRED",chosen))
+        key("esc","name cancelled")
+    key("f7","browser opened")
+    capture("recovery-unchanged-list",lambda f: copy_browser(f,"SAVED FILES",files))
+    key("4","native note opened")
+    capture("recovery-note",lambda f: check_note(f,"BACKUP","ALPHAX","LOADED FROM DISK"))
+    key("x","native edit")
+    key("f2","save refused")
+    capture("recovery-save-refused",lambda f: check_note(f,"BACKUP","ALPHAXX","RECOVERY REQUIRED"))
+    key("esc","close refused")
+    key("f3","reloaded")
+    capture("recovery-reload",lambda f: check_note(f,"BACKUP","ALPHAX","LOADED FROM DISK"))
+    key("esc","note closed")
+    data=output()
+    assert data.count(MARK+"name refused")==4
+    assert data.count(MARK+"save refused")==1
+    assert data.count(MARK+"save failure reason=RECOVERY REQUIRED")==1
+    for mark in ("file copied","file deleted","file renamed","file created","saved"):
+        assert MARK+mark+"\n" not in data
+    cmd("quit")
+
+
 def startup_ready(serial_text):
     # A fatal mount refusal is not a generic readiness timeout. Report the
     # last exact phase and reason without waiting for input on an exited VM.
@@ -531,6 +577,9 @@ def main(folder, mode):
                 return
             if mode.startswith("deletion-"):
                 deletion(mode,key,capture,output,cmd)
+                return
+            if mode=="metadata-degraded":
+                degraded_metadata(key,capture,output,cmd)
                 return
             if mode=="info-corrupt":
                 corrupt_info(key,capture,output,cmd)

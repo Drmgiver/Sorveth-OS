@@ -230,18 +230,27 @@ impl StorageDialog {
             let top = y + 29 + row as u32 * 13;
             surface.text(x + 8, top, label, 1, FOCUSED);
             let (digits, start) = decimal(value);
-            surface.text(
-                x + 112,
-                top,
-                core::str::from_utf8(&digits[start..]).unwrap(),
-                1,
-                TEXT,
-            );
+            let value = if self.usage.recovery_read_only && (3..=5).contains(&row) {
+                "UNKNOWN"
+            } else {
+                core::str::from_utf8(&digits[start..]).unwrap()
+            };
+            surface.text(x + 112, top, value, 1, TEXT);
             if row == 0 {
                 surface.text(x + 130, top, "OF 8", 1, TEXT);
             }
         }
-        surface.text(x + 8, y + 121, "512 BYTES PER SECTOR", 1, TEXT);
+        surface.text(
+            x + 8,
+            y + 121,
+            if self.usage.recovery_read_only {
+                "RECOVERY READ ONLY"
+            } else {
+                "512 BYTES PER SECTOR"
+            },
+            1,
+            TEXT,
+        );
         surface.text(x + 8, y + 135, "ESC CLOSE", 1, TEXT);
     }
 }
@@ -548,9 +557,11 @@ fn storage_status<E>(error: ServiceError<E>) -> &'static str {
             "NAME EXISTS"
         }
         ServiceError::Storage(catalog_io::Error::Catalog(CatalogError::Full)) => "CATALOG FULL",
-        ServiceError::RecoveryRequired | ServiceError::Storage(catalog_io::Error::Uncertain) => {
-            "RECOVERY REQUIRED"
-        }
+        ServiceError::RecoveryRequired
+        | ServiceError::Storage(
+            catalog_io::Error::Uncertain
+            | catalog_io::Error::Catalog(CatalogError::RecoveryRequired),
+        ) => "RECOVERY REQUIRED",
         _ => "STORAGE REFUSED",
     }
 }
@@ -1123,6 +1134,12 @@ mod tests {
             "RECOVERY REQUIRED"
         );
         assert_eq!(
+            note_save_status::<()>(NoteError::Storage(ServiceError::Storage(
+                catalog_io::Error::Catalog(CatalogError::RecoveryRequired)
+            ))),
+            "RECOVERY REQUIRED"
+        );
+        assert_eq!(
             note_save_status::<()>(NoteError::Storage(ServiceError::Stale)),
             "STORAGE CHANGED"
         );
@@ -1198,6 +1215,8 @@ mod tests {
     fn storage_modal_fits_smallest_frame_and_consumes_pointer() {
         struct Witness {
             labels: usize,
+            unknown: usize,
+            recovery: bool,
         }
         impl Surface for Witness {
             fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, _: u32) {
@@ -1206,9 +1225,11 @@ mod tests {
             fn text(&mut self, x: u32, y: u32, text: &str, scale: u32, _: u32) {
                 assert!(x + text.len() as u32 * 6 * scale <= 386 && y + 8 * scale <= 229);
                 self.labels += 1;
+                self.unknown += usize::from(text == "UNKNOWN");
+                self.recovery |= text == "RECOVERY READ ONLY";
             }
         }
-        let dialog = StorageDialog {
+        let mut dialog = StorageDialog {
             usage: sorveth_note::catalog::Usage {
                 files: 8,
                 data_sectors: u32::MAX - 2,
@@ -1217,11 +1238,24 @@ mod tests {
                 free_sectors: u32::MAX - 4,
                 largest_run: u32::MAX - 4,
                 valid_slots: 2,
+                recovery_read_only: false,
             },
         };
-        let mut witness = Witness { labels: 0 };
+        let mut witness = Witness {
+            labels: 0,
+            unknown: 0,
+            recovery: false,
+        };
         dialog.draw(480, 320, &mut witness);
         assert_eq!(witness.labels, 18);
+        assert_eq!(witness.unknown, 0);
+        assert!(!witness.recovery);
+        dialog.usage.recovery_read_only = true;
+        dialog.usage.valid_slots = 1;
+        dialog.draw(480, 320, &mut witness);
+        assert_eq!(witness.labels, 36);
+        assert_eq!(witness.unknown, 3);
+        assert!(witness.recovery);
         let mut scene = Scene::default();
         scene.catalog.storage_dialog = Some(dialog);
         let active = scene.active;
