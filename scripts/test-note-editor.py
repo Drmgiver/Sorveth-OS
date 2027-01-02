@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual Space editor keyboard input, screenshot pixels and fresh boot."""
 import importlib.util
-import json
+from qmp_client import QMPClient
 import re
 from pathlib import Path
 import socket
@@ -109,15 +109,8 @@ def main(folder,mode):
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
         conn.settimeout(8);conn.connect(str(sock))
         with conn.makefile("rwb") as wire:
-            assert "QMP" in json.loads(wire.readline())
-            def cmd(name,args=None):
-                request={"execute":name}
-                if args is not None:request["arguments"]=args
-                wire.write(json.dumps(request).encode()+b"\n");wire.flush()
-                while True:
-                    result=json.loads(wire.readline())
-                    if "error" in result:raise RuntimeError(result["error"])
-                    if "return" in result:return result["return"]
+            cmd = QMPClient(wire).command
+
             def wait(mark,offset=0):
                 space.until(lambda:log.exists() and mark in log.read_text(errors="replace")[offset:],60)
             def key(name,mark=None):

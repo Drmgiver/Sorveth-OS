@@ -79,3 +79,33 @@ The aggregate `qemu-acceptance` job requires the source checks, both
 native guest suites and independent-root job to succeed. No test is
 removed or marked optional. This separates a copy fixture startup
 stall from another guest's test and reduces time to a useful result.
+
+## Native copy witness and monitor transport follow-up
+
+The independent copy job 164816802944 in exact run 53222661153
+(head 62d6de27f3b30730d382b75e3e6af741ae10b4c8) passed the complete
+first/restart fixture, including exact whole-media and unchanged
+post-reboot digest assertions. The archived raw framebuffer and serial
+witnesses (artifact 18434856401) were downloaded, hash checked, and
+replayed: five identities and byte lengths, original ALPHA untouched,
+independent BACKUP ALPHAX saved and reopened, and the binary confirmation
+passed. Both the first boot and independent cold boot show the files.
+This establishes the copy feature in the VM, not physical hardware.
+
+The same run's older qemu-boot job failed on the wrong-device legacy
+note-editor fixture before any input, because its initial QMP line did
+not contain a greeting. The exception did not retain that line, so
+the exact reason is unknown. The prior complete run 53209550349 passed
+its exact rerun, including the then-combined copy gate. The failure is
+not evidence of a copy data-integrity defect; aggregate acceptance in
+53222661153 remains red until all required jobs pass together.
+
+The three GUI probes now share a bounded QMP JSON transport. It consumes
+asynchronous events separately, requires a genuine greeting, correlates
+every response with a request ID, and records the unexpected object
+instead of a bare assertion. EOF, malformed or oversized messages,
+server errors, unexpected or ambiguous responses and event floods are
+failures. Seven host regression tests exercise these cases and are
+required by source CI. Existing guest readiness, input, pixels, disk
+oracles, exit status and timeout gates are unchanged. No guest
+kernel, driver, capability or storage logic is changed in this pass.

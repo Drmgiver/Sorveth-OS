@@ -12,6 +12,8 @@ jobs:
         with:
           targets: x86_64-unknown-uefi
           components: rustfmt
+      - name: QMP transport regression tests
+        run: python3 scripts/test-qmp-client.py
       - name: Host unit tests
         run: cargo test -p sorveth-abi -p sorveth-cap -p sorveth-memory -p sorveth-frames -p sorveth-paging -p sorveth-ipc -p sorveth-task -p sorveth-exchange -p sorveth-broker -p sorveth-core -p sorveth-note
       - name: Note fixture device identity test

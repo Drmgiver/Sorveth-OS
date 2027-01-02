@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real native browser keyboard/pointer and exact rendered glyph witnesses."""
 import importlib.util
-import json
+from qmp_client import QMPClient
 from pathlib import Path
 import socket
 import sys
@@ -381,19 +381,8 @@ def main(folder, mode):
         conn.settimeout(8)
         conn.connect(str(sock))
         with conn.makefile("rwb") as wire:
-            assert "QMP" in json.loads(wire.readline())
-            def cmd(name, args=None):
-                req = {"execute": name}
-                if args is not None:
-                    req["arguments"] = args
-                wire.write(json.dumps(req).encode()+b"\n")
-                wire.flush()
-                while True:
-                    r = json.loads(wire.readline())
-                    if "error" in r:
-                        raise RuntimeError(r["error"])
-                    if "return" in r:
-                        return r["return"]
+            cmd = QMPClient(wire).command
+
             def output():
                 return log.read_text(errors="replace") if log.exists() else ""
             def wait(mark, offset=0):

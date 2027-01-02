@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise a native guest with QMP keyboard and pointer events and verify VGA pixels."""
-import json
+from qmp_client import QMPClient
 from pathlib import Path
 import socket
 import struct
@@ -126,21 +126,7 @@ def main(directory):
         connection.settimeout(6)
         connection.connect(str(qmp))
         with connection.makefile("rwb") as wire:
-            if "QMP" not in json.loads(wire.readline()):
-                raise RuntimeError("missing QMP greeting")
-
-            def command(name, args=None):
-                request = {"execute": name}
-                if args is not None:
-                    request["arguments"] = args
-                wire.write(json.dumps(request).encode() + b"\n")
-                wire.flush()
-                while True:
-                    response = json.loads(wire.readline())
-                    if "error" in response:
-                        raise RuntimeError(response["error"])
-                    if "return" in response:
-                        return response["return"]
+            command = QMPClient(wire).command
 
             def wait_for(mark, start=0):
                 until(lambda: serial.exists() and mark in
