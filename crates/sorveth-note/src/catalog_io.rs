@@ -127,6 +127,21 @@ impl<'a, B: BlockDevice> Volume<'a, B> {
         self.publish(old, plan)
     }
 
+    /// Verify the exact catalog member's payload checksum and padding.
+    /// No bytes are exported and no sectors are written or flushed.
+    pub fn verify_file(&mut self, expected: Catalog, id: u32) -> Result<(), Error<B::Error>> {
+        let old = self.slots()?;
+        if catalog::open(self.geometry, &old)? != expected {
+            return Err(Error::Changed);
+        }
+        let file = *expected.find(id).ok_or(catalog::Error::NotFound)?;
+        let result = self.verify_extent(file);
+        if self.slots()? != old {
+            return Err(Error::Changed);
+        }
+        result
+    }
+
     fn verify_extent(&mut self, file: File) -> Result<(), Error<B::Error>> {
         let mut checksum = !0;
         for i in 0..file.sectors() {
@@ -336,6 +351,39 @@ mod tests {
         );
         assert_eq!(output, [0; 1041]);
     }
+    #[test]
+    fn exact_file_verification_rejects_stale_payload_and_padding_without_writes() {
+        let mut d = Mock::new();
+        let mut v = Volume::new(&mut d);
+        v.format_blank().unwrap();
+        let before = v.put(None, "File", &[3; 513]).unwrap();
+        let c = v.put(None, "Empty", &[]).unwrap();
+        assert_eq!(v.verify_file(before, 1), Err(Error::Changed));
+        assert_eq!(v.verify_file(c, 1), Ok(()));
+        assert_eq!(v.verify_file(c, 2), Ok(()));
+        assert_eq!(
+            v.verify_file(c, 99),
+            Err(Error::Catalog(catalog::Error::NotFound))
+        );
+        let writes = d.count;
+        let file = *c.find(1).unwrap();
+        d.disk[file.start() as usize][0] ^= 1;
+        assert_eq!(
+            Volume::new(&mut d).verify_file(c, 1),
+            Err(Error::Catalog(catalog::Error::BadData))
+        );
+        d.disk[file.start() as usize][0] ^= 1;
+        d.disk[file.start() as usize + 1][1] = 9;
+        let damaged = d.disk;
+        assert_eq!(
+            Volume::new(&mut d).verify_file(c, 1),
+            Err(Error::DataMismatch)
+        );
+        assert_eq!(Volume::new(&mut d).verify_file(c, 2), Ok(()));
+        assert_eq!(d.count, writes);
+        assert_eq!(d.disk, damaged);
+    }
+
     #[test]
     fn fault_at_each_io_boundary_never_publishes_unverified_data() {
         let mut initial = Mock::new();

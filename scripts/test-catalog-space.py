@@ -274,10 +274,24 @@ def copy_browser(frame,title,files):
         glyphs(frame,name,x+20,top,1,TEXT)
         glyphs(frame,"ID",x+20,top+9,1,MINT)
         glyphs(frame,str(identity),x+38,top+9,1,TEXT)
-        hint="COPY FILE" if title=="COPY FILES" else ("TOO LARGE" if identity in (3,5) else "OPEN NOTE")
+        hint="INSPECT" if title=="FILE INFO" else ("COPY FILE" if title=="COPY FILES" else ("TOO LARGE" if identity in (3,5) else "OPEN NOTE"))
         glyphs(frame,hint,x+112,top+9,1,MINT)
         glyphs(frame,"B",x+184,top+9,1,MINT)
         glyphs(frame,str(size),x+196,top+9,1,TEXT)
+
+
+def check_file_info(frame, name, identity, size, integrity="CHECKSUM OK"):
+    w,h,_=frame
+    x,y=w//4+26,h//4
+    glyphs(frame,"FILE DETAILS",x+8,y+8,2,MINT)
+    glyphs(frame,name.ljust(32),x+8,y+32,1,TEXT)
+    glyphs(frame,"ID",x+8,y+43,1,MINT)
+    glyphs(frame,str(identity).ljust(10),x+62,y+43,1,TEXT)
+    glyphs(frame,"BYTES",x+8,y+56,1,MINT)
+    glyphs(frame,str(size).ljust(10),x+62,y+56,1,TEXT)
+    glyphs(frame,integrity.ljust(20),x+8,y+72,1,MINT)
+    glyphs(frame,"READ ONLY",x+8,y+90,1,TEXT)
+    glyphs(frame,"ESC CLOSE",x+8,y+107,1,TEXT)
 
 
 def copying(mode,key,capture,output,cmd):
@@ -297,9 +311,20 @@ def copying(mode,key,capture,output,cmd):
         for ch in word.lower():
             key(ch,"name edited")
     if mode=="copy-first":
+        key("f9","info browser opened")
+        browser("info-original-list","FILE INFO",original)
+        key("8","empty row refused")
+        key("3","info opened")
+        capture("info-archive",lambda f: check_file_info(f,"Archive",3,513))
+        key("f12","info input ignored")
+        key("f4","info input ignored")
+        capture("info-modal-unchanged",lambda f: check_file_info(f,"Archive",3,513))
+        key("esc","info closed")
         key("f7","browser opened")
         key("1","native note opened")
         key("x","native edit")
+        key("f9","browse refused active note")
+        capture("info-active-refused",lambda f: check_note(f,"Alpha","ALPHAX","CLOSE NOTE FIRST"))
         key("f12","browse refused active note")
         capture("copy-active-refused",lambda f: check_note(f,"Alpha","ALPHAX","CLOSE NOTE FIRST"))
         key("f3","reloaded")
@@ -341,6 +366,15 @@ def copying(mode,key,capture,output,cmd):
         dialog("copy-binary-confirm","ARCHIVE2","ENTER TO CONFIRM",("Archive",3))
         key("ret","file copied")
     files=original+[("BACKUP",4,6),("ARCHIVE2",5,513)]
+    key("f9","info browser opened")
+    browser("info-copied-list","FILE INFO",files)
+    key("5","info opened")
+    capture("info-copied-archive",lambda f: check_file_info(f,"ARCHIVE2",5,513))
+    key("esc","info closed")
+    key("f9","info browser opened")
+    key("4","info opened")
+    capture("info-copied-note",lambda f: check_file_info(f,"BACKUP",4,6))
+    key("esc","info closed")
     key("f7","browser opened")
     browser("all-copy-identities","SAVED FILES",files)
     key("1","native note opened")
@@ -355,7 +389,31 @@ def copying(mode,key,capture,output,cmd):
     for mark in ("SORVETH NOTE SESSION: created","SORVETH NOTE SESSION: retired",MARK+"native root reclaimed"):
         assert data.count(mark)==expected,(mark,data.count(mark))
     assert data.count(MARK+"file copied")==2*int(mode=="copy-first")
+    assert data.count(MARK+"info opened")==2+int(mode=="copy-first")
+    assert data.count(MARK+"info closed")==2+int(mode=="copy-first")
     assert data.count("SORVETH NOTE SERVICE: save authorized")==int(mode=="copy-first")
+    cmd("quit")
+
+
+def corrupt_info(key,capture,output,cmd):
+    files=[("Alpha",1,5),("Beta",2,4),("Archive",3,513),("BACKUP",4,6),("ARCHIVE2",5,513)]
+    for row,name,identity,size,status in [
+        (3,"Archive",3,513,"DATA CHECK FAILED"),
+        (5,"ARCHIVE2",5,513,"DATA CHECK FAILED"),
+        (4,"BACKUP",4,6,"CHECKSUM OK"),
+    ]:
+        key("f9","info browser opened")
+        capture("corrupt-list-"+str(row),lambda f: copy_browser(f,"FILE INFO",files))
+        key(str(row),"info opened")
+        capture("corrupt-info-"+str(row),
+                lambda f: check_file_info(f,name,identity,size,status))
+        key("esc","info closed")
+    data=output()
+    assert data.count(MARK+"info opened")==3
+    assert data.count(MARK+"info closed")==3
+    for mark in ("SORVETH NOTE SESSION: created","SORVETH NOTE SERVICE: save authorized",
+                 MARK+"file copied",MARK+"file deleted",MARK+"file renamed"):
+        assert mark not in data
     cmd("quit")
 
 
@@ -437,6 +495,9 @@ def main(folder, mode):
                 return
             if mode.startswith("deletion-"):
                 deletion(mode,key,capture,output,cmd)
+                return
+            if mode=="info-corrupt":
+                corrupt_info(key,capture,output,cmd)
                 return
             if mode.startswith("copy-"):
                 copying(mode,key,capture,output,cmd)

@@ -54,6 +54,7 @@ enum BrowserMode {
     Rename,
     Delete,
     Copy,
+    Info,
 }
 
 pub(super) struct Browser {
@@ -138,6 +139,7 @@ impl Browser {
                 BrowserMode::Rename => "RENAME FILES",
                 BrowserMode::Delete => "DELETE FILES",
                 BrowserMode::Copy => "COPY FILES",
+                BrowserMode::Info => "FILE INFO",
             },
             2,
             FOCUSED,
@@ -171,6 +173,7 @@ impl Browser {
                         BrowserMode::Delete => "DELETE FILE",
                         BrowserMode::Copy if file.len() as usize > MAX_REQUEST => "TOO LARGE",
                         BrowserMode::Copy => "COPY FILE",
+                        BrowserMode::Info => "INSPECT",
                         BrowserMode::Open if file.len() as usize > CAPACITY => "TOO LARGE",
                         BrowserMode::Open => "OPEN NOTE",
                     },
@@ -200,6 +203,90 @@ impl Browser {
             1,
             TEXT,
         );
+    }
+}
+
+// This modal contains only the trusted metadata and integrity result.
+// It has no handle, mutation action, extent, or app session.
+pub(super) struct InfoDialog {
+    name: [u8; MAX_NAME],
+    name_len: usize,
+    id: u32,
+    bytes: u32,
+    integrity: &'static str,
+}
+
+impl InfoDialog {
+    fn inspect<B: BlockDevice>(
+        baseline: Catalog,
+        file: File,
+        service: &mut Service<'_, B>,
+    ) -> Result<Self, &'static str> {
+        let current = service.inventory().map_err(storage_status)?;
+        if current != baseline || current.find(file.id()).copied() != Some(file) {
+            return Err("STORAGE CHANGED");
+        }
+        let integrity = if file.len() as usize > MAX_REQUEST {
+            "CHECK TOO LARGE"
+        } else {
+            let grant = service
+                .grant(file.id(), Rights::READ)
+                .map_err(storage_status)?;
+            let result = service
+                .inspect(grant)
+                .and_then(|snap| service.verify(grant, snap));
+            if service.revoke(grant).is_err() {
+                crate::halt_forever();
+            }
+            match result {
+                Ok(()) => "CHECKSUM OK",
+                Err(ServiceError::Storage(
+                    catalog_io::Error::DataMismatch
+                    | catalog_io::Error::Catalog(CatalogError::BadData),
+                )) => "DATA CHECK FAILED",
+                Err(error) => match storage_status(error) {
+                    "STORAGE CHANGED" => return Err("STORAGE CHANGED"),
+                    "RECOVERY REQUIRED" => return Err("RECOVERY REQUIRED"),
+                    _ => "CHECK FAILED",
+                },
+            }
+        };
+        let (name, name_len) = display_name(file.name());
+        Ok(Self {
+            name,
+            name_len,
+            id: file.id(),
+            bytes: file.len(),
+            integrity,
+        })
+    }
+
+    pub(super) fn draw(&self, width: u32, height: u32, surface: &mut impl Surface) {
+        let (x, y, w) = Browser::frame(width, height);
+        surface.rect(x, y, w, 130, FOCUSED);
+        surface.rect(x + 2, y + 2, w - 4, 126, INK);
+        surface.text(x + 8, y + 8, "FILE DETAILS", 2, FOCUSED);
+        surface.text(
+            x + 8,
+            y + 32,
+            core::str::from_utf8(&self.name[..self.name_len]).unwrap(),
+            1,
+            TEXT,
+        );
+        for (label, value, top) in [("ID", self.id, 43), ("BYTES", self.bytes, 56)] {
+            surface.text(x + 8, y + top, label, 1, FOCUSED);
+            let (digits, start) = decimal(value);
+            surface.text(
+                x + 62,
+                y + top,
+                core::str::from_utf8(&digits[start..]).unwrap(),
+                1,
+                TEXT,
+            );
+        }
+        surface.text(x + 8, y + 72, self.integrity, 1, FOCUSED);
+        surface.text(x + 8, y + 90, "READ ONLY", 1, TEXT);
+        surface.text(x + 8, y + 107, "ESC CLOSE", 1, TEXT);
     }
 }
 
@@ -501,6 +588,7 @@ impl NoteView {
 pub(super) struct View {
     pub(super) browser: Option<Browser>,
     pub(super) name_dialog: Option<NameDialog>,
+    pub(super) info_dialog: Option<InfoDialog>,
     pub(super) note: Option<NoteView>,
     pub(super) status: &'static str,
 }
@@ -650,6 +738,15 @@ impl Controller {
         service: &mut Service<'_, B>,
         action: Action,
     ) -> bool {
+        if scene.catalog.info_dialog.is_some() {
+            if action == Action::CloseFocused {
+                scene.catalog.info_dialog = None;
+                Self::status(scene, "", "SORVETH CATALOG SPACE: info closed");
+            } else {
+                crate::serial::write_line("SORVETH CATALOG SPACE: info input ignored");
+            }
+            return true;
+        }
         if scene.catalog.name_dialog.is_some() {
             match action {
                 Action::CloseFocused => {
@@ -723,6 +820,19 @@ impl Controller {
                     let browser = scene.catalog.browser.take().unwrap();
                     match browser.mode {
                         BrowserMode::Open => self.open(scene, service, file),
+                        BrowserMode::Info => {
+                            match InfoDialog::inspect(browser.baseline, file, service) {
+                                Ok(info) => {
+                                    scene.catalog.info_dialog = Some(info);
+                                    crate::serial::write_line("SORVETH CATALOG SPACE: info opened");
+                                }
+                                Err(status) => Self::status(
+                                    scene,
+                                    status,
+                                    "SORVETH CATALOG SPACE: info refused",
+                                ),
+                            }
+                        }
                         BrowserMode::Rename => {
                             scene.catalog.name_dialog =
                                 Some(NameDialog::new(browser.baseline, NameIntent::Rename(file)));
@@ -754,6 +864,7 @@ impl Controller {
             | Action::BrowseNotes
             | Action::DeleteFile
             | Action::CopyFile
+            | Action::FileInfo
                 if scene.active == 0 =>
             {
                 if self.note.is_some() {
@@ -787,6 +898,10 @@ impl Controller {
                                 "SORVETH CATALOG SPACE: rename browser opened",
                             );
                         }
+                        Action::FileInfo => {
+                            scene.catalog.browser = Some(Browser::new(catalog, BrowserMode::Info));
+                            crate::serial::write_line("SORVETH CATALOG SPACE: info browser opened");
+                        }
                         Action::CopyFile => {
                             scene.catalog.browser = Some(Browser::new(catalog, BrowserMode::Copy));
                             crate::serial::write_line("SORVETH CATALOG SPACE: copy browser opened");
@@ -819,7 +934,8 @@ impl Controller {
             | Action::NoteRename
             | Action::RenameConfirm
             | Action::DeleteFile
-            | Action::CopyFile => {}
+            | Action::CopyFile
+            | Action::FileInfo => {}
             Action::NoteChar(_) | Action::NoteBackspace if scene.note_focused() => {
                 let note = self.note.as_mut().unwrap();
                 let event = match action {
@@ -1003,6 +1119,39 @@ mod tests {
         }
         dlg
     }
+    #[test]
+    fn file_info_checks_current_identity_and_retires_every_read_grant() {
+        use sorveth_note::catalog_io::Volume;
+        let mut disk = TestDisk {
+            blocks: [[0; sorveth_note::SLOT_SIZE]; 32],
+            writes: 0,
+        };
+        let mut volume = Volume::new(&mut disk);
+        volume.format_blank().unwrap();
+        let mut service = Service::new(volume).unwrap();
+        service.provision("ARCHIVE", &[7; 513]).unwrap();
+        service.provision("EMPTY FILE", &[]).unwrap();
+        let base = service.inventory().unwrap();
+        for _ in 0..40 {
+            for id in [1, 2] {
+                let file = *base.find(id).unwrap();
+                let info = InfoDialog::inspect(base, file, &mut service).unwrap();
+                assert_eq!(info.id, file.id());
+                assert_eq!(info.bytes, file.len());
+                assert_eq!(&info.name[..info.name_len], file.name().as_bytes());
+                assert_eq!(info.integrity, "CHECKSUM OK");
+            }
+        }
+        assert_eq!(service.inventory().unwrap(), base);
+        service.provision("OTHER", &[]).unwrap();
+        assert!(matches!(
+            InfoDialog::inspect(base, *base.find(1).unwrap(), &mut service),
+            Err("STORAGE CHANGED")
+        ));
+        drop(service);
+        assert_eq!(disk.writes, 6); // format, two payload sectors and three metadata writes
+    }
+
     #[test]
     fn trusted_name_commit_rejects_blank_duplicate_stale_and_full_without_overwrite() {
         use sorveth_note::catalog_io::Volume;

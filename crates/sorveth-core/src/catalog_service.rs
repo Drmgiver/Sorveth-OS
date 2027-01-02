@@ -255,6 +255,23 @@ impl<'a, B: BlockDevice> Service<'a, B> {
         result
     }
 
+    /// Read-only bounded integrity check under the exact file grant.
+    /// No data buffer or file extent crosses the service boundary.
+    #[cfg(feature = "qemu-catalog-space")]
+    pub(crate) fn verify(
+        &mut self,
+        handle: Handle,
+        expected: Snapshot,
+    ) -> Result<(), Error<B::Error>> {
+        let current = self.current(handle, expected, Rights::READ)?;
+        Self::bounded(current.len() as usize)?;
+        let baseline = self.observed.ok_or(Error::Missing)?;
+        let result = self.volume.verify_file(baseline, current.id());
+        // Reconcile any externally changed catalog before returning success.
+        self.observed_catalog()?;
+        result.map_err(Into::into)
+    }
+
     pub(crate) fn replace(
         &mut self,
         handle: Handle,
@@ -434,6 +451,47 @@ mod tests {
         assert_eq!(s.read(next, a0, &mut bytes), Err(Error::Authority));
         s.read(next, next0, &mut bytes).unwrap();
         assert_eq!(bytes, [1; 600]);
+        drop(s);
+        assert_eq!(disk.sectors, baseline);
+    }
+
+    #[cfg(feature = "qemu-catalog-space")]
+    #[test]
+    fn verify_is_read_only_exact_scoped_and_distinguishes_corruption() {
+        let probe = IoProbe::default();
+        let mut disk = Disk::new(&probe);
+        setup(&mut disk);
+        let baseline = disk.sectors;
+        let mut s = Service::new(Volume::new(&mut disk)).unwrap();
+        let a = s.grant(1, Rights::READ).unwrap();
+        let b = s.grant(2, Rights::READ).unwrap();
+        let a0 = s.inspect(a).unwrap();
+        let b0 = s.inspect(b).unwrap();
+        let file = *s.inventory().unwrap().find(1).unwrap();
+        let before = (probe.reads.get(), probe.writes.get());
+        assert_eq!(s.verify(a, b0), Err(Error::Authority));
+        assert_eq!((probe.reads.get(), probe.writes.get()), before);
+        assert_eq!(s.verify(a, a0), Ok(()));
+        probe.corrupt_read.set(Some(file.start()));
+        assert_eq!(
+            s.verify(a, a0),
+            Err(Error::Storage(catalog_io::Error::Catalog(
+                sorveth_note::catalog::Error::BadData
+            )))
+        );
+        assert_eq!(s.verify(b, b0), Ok(()));
+        probe.corrupt_read.set(None);
+        probe.fail.set(Some(file.start()));
+        assert_eq!(
+            s.verify(a, a0),
+            Err(Error::Storage(catalog_io::Error::Io(())))
+        );
+        probe.fail.set(None);
+        s.revoke(a).unwrap();
+        let reads = probe.reads.get();
+        assert_eq!(s.verify(a, a0), Err(Error::Authority));
+        assert_eq!(probe.reads.get(), reads);
+        assert_eq!(probe.writes.get(), before.1);
         drop(s);
         assert_eq!(disk.sectors, baseline);
     }
